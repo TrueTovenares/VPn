@@ -1,0 +1,7 @@
+[Unit]
+Description=AWG router healthcheck (tunnel, routes, panel)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/awg-healthcheck.sh
+TimeoutStartSec=120

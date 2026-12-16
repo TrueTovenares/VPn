@@ -13,3 +13,7 @@ __pycache__/
 *.conf
 clients/
 
+# Не секреты — шаблоны системных конфигов, которые должны быть в репо
+!config/resolvconf.conf
+!systemd/awg-quick@awg1.service.d/after.conf
+

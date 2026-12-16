@@ -58,9 +58,11 @@
 | Серверный интерфейс | `/etc/amnezia/amneziawg/awg0.conf` | `10.8.0.1/24`, UDP `51820` |
 | Upstream-интерфейс | `/etc/amnezia/amneziawg/awg1.conf` | `10.71.107.82/32`, `Table = off` |
 | Клиентские конфиги | `/etc/amnezia/amneziawg/clients/` | по два файла на клиента: внешний и локальный |
-| Правила маршрутизации | `/etc/systemd/system/awg-rules.service` | policy-rule + default в таблице 100 |
-| Обновление RU-маршрутов | `/usr/local/bin/update-ru-routes.sh` | скачивает RU-список и применяет только diff в таблице 100 |
-| Cron RU-обновления | `root` crontab | `0 4 * * *` |
+| Правила маршрутизации | `/etc/systemd/system/awg-rules.service` | policy-rule, `default dev awg1` + blackhole-страховка в таблице 100; `PartOf=awg-quick@*` |
+| Обновление RU-маршрутов | `/usr/local/bin/update-ru-routes.sh` | diff в таблице 100; список кэшируется в `/var/lib/ru-routes/` |
+| RU: восстановление и обновление | `ru-routes.service` + `ru-routes-refresh.timer` | `--restore` из кэша при старте, скачивание каждые 6 ч |
+| Healthcheck | `awg-healthcheck.timer` (1 мин) | туннель, маршруты, RU, панель; авто-рестарт и алерты |
+| Бэкапы | `awg-backup.timer` (03:30) | `/var/backups/awg-router/*.tgz`, 14 последних |
 | NAT/MSS | `/etc/iptables/rules.v4` | `iptables-persistent` |
 | Sysctl | `/etc/sysctl.d/99-amneziawg-security.conf` | `ip_forward=1`, `rp_filter=2`, BBR и др. |
 | DKMS-модуль | `amneziawg` + `amneziawg-ensure-module.service` | пересборка после обновления ядра |

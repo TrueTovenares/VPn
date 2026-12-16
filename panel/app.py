@@ -134,9 +134,14 @@ def detect_internal():
     return "127.0.0.1"
 
 EXT_IP_CACHE_FILE = "/var/lib/awg-web/last-external-ip"
-EXT_IP_TTL = 60
+EXT_IP_TTL = 600            # доверяем полученному IP 10 минут
+EXT_IP_RETRY = 120          # как часто обновляем в фоне
+EXT_IP_PROVIDERS = ("https://api.ipify.org", "https://icanhazip.com", "https://ifconfig.me")
 _ext_cache = {"value": None, "ts": 0.0}
 _ext_lock = threading.Lock()
+_ext_fetch_lock = threading.Lock()
+_ext_thread = None
+_ext_thread_lock = threading.Lock()
 
 def _valid_ip(s):
     """Строгая проверка IPv4-адреса."""
@@ -173,69 +178,118 @@ def _remember_ext(ip):
     except Exception:
         pass
 
+def _ext_fetch():
+    """Опросить провайдеров по очереди, вернуть валидный IPv4 или None."""
+    for url in EXT_IP_PROVIDERS:
+        try:
+            out = subprocess.check_output(
+                ['curl', '-4', '-s', '--max-time', '3', url], timeout=5).decode().strip()
+        except Exception:
+            continue
+        if _valid_ip(out):
+            return out
+    return None
+
+def _ext_refresh_once():
+    """Один синхронный опрос (single-flight, чтобы потоки не дублировали curl)."""
+    with _ext_fetch_lock:
+        ip = _ext_fetch()
+    if ip and ip != "0.0.0.0":
+        _remember_ext(ip)
+        return ip
+    return None
+
+def _ext_loop():
+    time.sleep(1)
+    while True:
+        try:
+            _ext_refresh_once()
+        except Exception:
+            pass
+        time.sleep(EXT_IP_RETRY)
+
+def _ensure_ext_thread():
+    global _ext_thread
+    with _ext_thread_lock:
+        if _ext_thread and _ext_thread.is_alive():
+            return
+        _ext_thread = threading.Thread(target=_ext_loop, daemon=True)
+        _ext_thread.start()
+
 def detect_external():
+    """Внешний IP: из кэша, обновление — в фоне.
+
+    Раньше каждый запрос `/` (раз в 60 с) синхронно ходил в ifconfig.me:
+    при мёртвом VPN/DNS страница висела до 5 с, а создание клиента падало
+    с 0.0.0.0. Теперь запрос никогда не ждёт сеть, если IP уже известен.
+    """
     if EXTERNAL_ENDPOINT: return EXTERNAL_ENDPOINT
     now = time.time()
     with _ext_lock:
-        if _ext_cache["value"] and now - _ext_cache["ts"] < EXT_IP_TTL:
-            return _ext_cache["value"]
-    try:
-        out = subprocess.check_output(['curl', '-s', '--max-time', '3', 'ifconfig.me'], timeout=5).decode().strip()
-        if _valid_ip(out):
-            _remember_ext(out)
-            return out
-    except Exception:
-        pass
-    # fallback: последний известный внешний IP (чтобы не отдавать 0.0.0.0 в конфигах)
-    with _ext_lock:
-        if _ext_cache["value"]:
-            return _ext_cache["value"]
-    try:
-        with open(EXT_IP_CACHE_FILE, encoding="utf-8") as f:
-            ip = f.read().strip()
-        if _valid_ip(ip):
-            with _ext_lock: _ext_cache.update({"value": ip, "ts": time.time()})
-            return ip
-    except Exception:
-        pass
-    return "0.0.0.0"
+        val, ts = _ext_cache["value"], _ext_cache["ts"]
+    if val and now - ts < EXT_IP_TTL:
+        return val
+    if not val:
+        # первый запрос после старта — читаем с диска, без сети
+        try:
+            with open(EXT_IP_CACHE_FILE, encoding="utf-8") as f:
+                ip = f.read().strip()
+            if _valid_ip(ip):
+                with _ext_lock: _ext_cache.update({"value": ip, "ts": time.time()})
+                _ensure_ext_thread()
+                return ip
+        except Exception:
+            pass
+    _ensure_ext_thread()
+    if val:
+        return val
+    # истории нет совсем — один ограниченный синхронный опрос
+    ip = _ext_refresh_once()
+    return ip or "0.0.0.0"
 
 def parse_peers():
+    """Пиры из awg0.conf.
+
+    Блок каждого пира сохраняется целиком (`raw`), поэтому delete/rename/
+    откат не теряют PresharedKey, PersistentKeepalive, комментарии и прочие
+    директивы — раньше при перезаписи оставались только PublicKey/AllowedIPs.
+    """
     if not os.path.exists(AWG_CONF):
         return []
     with open(AWG_CONF, encoding="utf-8") as f:
         lines = f.readlines()
 
-    peers = []
+    starts = []          # индексы строк, с которых начинается группа пира
     i, n = 0, len(lines)
     while i < n:
         s = lines[i].strip()
-        name = None
         if s.startswith('# Name = '):
-            name = s[len('# Name = '):]
             j = i + 1
             while j < n and lines[j].strip() == '':
                 j += 1
             if j < n and lines[j].strip() == '[Peer]':
-                i = j
-            else:
-                i += 1
+                starts.append(i)
+                i = j + 1
                 continue
-        elif s != '[Peer]':
-            i += 1
-            continue
-
-        peer = {'name': name, 'public_key': None, 'allowed_ips': None}
+        elif s == '[Peer]':
+            starts.append(i)
         i += 1
-        while i < n:
-            s2 = lines[i].strip()
-            if s2 == '' or s2.startswith('# Name = ') or s2 == '[Peer]':
-                break
-            if s2.startswith('PublicKey = '):
-                peer['public_key'] = s2[len('PublicKey = '):]
-            elif s2.startswith('AllowedIPs = '):
-                peer['allowed_ips'] = s2[len('AllowedIPs = '):]
-            i += 1
+
+    peers = []
+    for k, start in enumerate(starts):
+        end = starts[k + 1] if k + 1 < len(starts) else n
+        block = lines[start:end]
+        while block and block[-1].strip() == '':
+            block.pop()
+        peer = {'name': None, 'public_key': None, 'allowed_ips': None, 'raw': block}
+        for line in block:
+            s = line.strip()
+            if s.startswith('# Name = '):
+                peer['name'] = s[len('# Name = '):]
+            elif s.startswith('PublicKey = '):
+                peer['public_key'] = s[len('PublicKey = '):]
+            elif s.startswith('AllowedIPs = '):
+                peer['allowed_ips'] = s[len('AllowedIPs = '):]
         if peer['public_key']:
             peers.append(peer)
     return peers
@@ -245,14 +299,26 @@ def rewrite_peers(peers):
         content = f.read()
     m = re.search(r'(?:^|\n)(?:# Name = \S+\n)?\[Peer\]', content)
     interface = content[:m.start()].rstrip() if m else content.rstrip()
+    if not interface.strip():
+        interface = "[Interface]"
     out = [interface]
     for p in peers:
         out.append("")
-        if p.get("name"):
-            out.append(f"# Name = {p['name']}")
-        out.append("[Peer]")
-        out.append(f"PublicKey = {p['public_key']}")
-        out.append(f"AllowedIPs = {p['allowed_ips']}")
+        raw = list(p.get('raw') or [])
+        if not raw:
+            if p.get('name'):
+                out.append(f"# Name = {p['name']}")
+            out.append("[Peer]")
+            out.append(f"PublicKey = {p['public_key']}")
+            out.append(f"AllowedIPs = {p['allowed_ips']}")
+            continue
+        body = [ln.rstrip('\n') for ln in raw]
+        if p.get('name'):
+            if body and body[0].startswith('# Name = '):
+                body[0] = f"# Name = {p['name']}"
+            else:
+                body.insert(0, f"# Name = {p['name']}")
+        out.extend(body)
     _atomic_write(AWG_CONF, "\n".join(out) + "\n")
 
 def get_server_public():
@@ -572,7 +638,18 @@ def iface_status(iface):
     peers = info["peers"]
     hs = [p["handshake"] for p in peers if p.get("handshake") is not None]
     best_age = min(hs) if hs else None
-    hs_cls, _, hs_card_cls = _hs_state(best_age)
+    peers_active = sum(1 for p in peers if p.get("handshake") is not None and p["handshake"] <= HS_OK_AGE)
+    # Карточка «зелёная», только если есть живые пиры. Раньше цвет считался по
+    # самому свежему handshake, поэтому карточка светилась зелёной при мёртвых
+    # клиентах.
+    if peers_active:
+        hs_cls, hs_card_cls = "hs-ok", ""
+    elif best_age is not None and best_age <= HS_ERR_AGE:
+        hs_cls, hs_card_cls = "hs-warn", "stale-warn"
+    elif peers:
+        hs_cls, hs_card_cls = "hs-err", "stale-err"
+    else:
+        hs_cls, hs_card_cls = "hs-none", ""
     up = _svc_uptime(iface)
     return {
         "name": iface,
@@ -582,7 +659,7 @@ def iface_status(iface):
         "cls": "ok" if state == "active" else ("err" if state == "failed" else "warn"),
         "port": info.get("port") or "—",
         "peers": len(peers),
-        "peers_active": sum(1 for p in peers if p.get("handshake") is not None and p["handshake"] <= HS_OK_AGE),
+        "peers_active": peers_active,
         "handshake": "нет" if best_age is None else _ru_dur(best_age) + " назад",
         "hs_cls": hs_cls,
         "hs_card_cls": hs_card_cls,
@@ -596,7 +673,7 @@ RU_SCRIPT = "/usr/local/bin/update-ru-routes.sh"
 RU_LOCK = "/run/update-ru-routes.lock"
 RU_TABLE = "100"
 RU_GATEWAY = "192.168.89.1"
-RU_LIST_FILE = "/tmp/ru-aggregated.zone"
+RU_LIST_FILE = "/var/lib/ru-routes/ru-aggregated.zone"
 RU_LOG = "/var/log/ru-routes-update.log"
 
 _ru_lock = threading.Lock()
@@ -655,6 +732,9 @@ def auth():
     # вызывает второе окно пароля сразу после успешного входа. Отдаём 204.
     if request.method == "GET" and _public_asset(request.path):
         return Response(status=204)
+    # Healthcheck для systemd/мониторинга: без пароля и без данных.
+    if request.method == "GET" and request.path == "/healthz":
+        return Response("ok\n", mimetype="text/plain")
     ip = _client_ip()
     if _rate_limited(ip):
         return Response("Too many failed login attempts. Try again later.\n", 429,
@@ -752,7 +832,7 @@ td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:
 <table class="kv">
 <tr><th>Порт</th><td data-f="port">{{ i.port }}</td></tr>
 <tr><th>Пиры</th><td data-f="peers">{{ i.peers }} (активных {{ i.peers_active }})</td></tr>
-<tr><th>Handshake</th><td><span class="{{ i.hs_cls }}" data-f="hs" title="зелёный — на связи, оранжевый — был недавно, красный — нет связи больше суток">{{ i.handshake }}</span></td></tr>
+<tr><th>Последний handshake</th><td><span class="{{ i.hs_cls }}" data-f="hs" title="зелёный — есть живой пир, оранжевый — был недавно, красный — нет связи больше суток">{{ i.handshake }}</span></td></tr>
 <tr><th>Трафик</th><td><span data-f="rx">{{ i.rx }}</span> ↓ / <span data-f="tx">{{ i.tx }}</span> ↑</td></tr>
 <tr><th>Uptime</th><td data-f="uptime">{{ i.uptime }}</td></tr>
 </table>
@@ -803,10 +883,10 @@ td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:
 {% if p.has_client %}
 <td><a href="/qr/{{ p.name|urlencode }}" class="btn btn-sm">QR</a></td>
 <td><a href="/config/{{ p.name|urlencode }}" class="btn btn-sm">.conf ×2</a></td>
-<td><form method="post" action="/delete/{{ p.name|urlencode }}" style="margin:0"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="btn btn-sm btn-danger" onclick="return confirm('Удалить пира?')">×</button></form></td>
 {% else %}
-<td colspan="3" style="color:#888">— внешний пир (без QR) —</td>
+<td colspan="2" style="color:#888">— нет файлов конфига —</td>
 {% endif %}
+<td>{% if p.name %}<form method="post" action="/delete/{{ p.name|urlencode }}" style="margin:0"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="btn btn-sm btn-danger" onclick="return confirm('Удалить пира {{ p.name }}?')">×</button></form>{% else %}—{% endif %}</td>
 </tr>
 {% endfor %}
 </table>
@@ -952,6 +1032,10 @@ def create():
     os.makedirs(CLIENTS_DIR, exist_ok=True)
     if detect_external() == "0.0.0.0":
         return redirect(url_for('index', msg='Не удалось определить внешний IP — клиент не создан', ok=0))
+    if _svc_state('awg0') != 'active':
+        # Иначе пир попадёт в конфиг, но не в работающий интерфейс: клиент
+        # получит .conf, который «не подключается», до следующего рестарта.
+        return redirect(url_for('index', msg='awg0 не запущен — сначала поднимите интерфейс', ok=0))
     with open(AWG_CONF + '.lock', 'w', encoding="utf-8") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         try:
@@ -972,8 +1056,12 @@ def create():
             with open(AWG_CONF, 'a', encoding="utf-8") as f:
                 f.write(f"\n# Name = {name}\n[Peer]\nPublicKey = {pub}\nAllowedIPs = {ip32}\n")
             os.chmod(AWG_CONF, 0o600)
-            subprocess.run(['awg', 'set', 'awg0', 'peer', pub, 'allowed-ips', ip32],
-                           check=False, timeout=10)
+            r = subprocess.run(['awg', 'set', 'awg0', 'peer', pub, 'allowed-ips', ip32],
+                               capture_output=True, timeout=10)
+            if r.returncode != 0:
+                rewrite_peers(peers)
+                err = (r.stderr or b'').decode(errors='ignore').strip()
+                return redirect(url_for('index', msg=f'awg set не применил пира: {err[:200] or r.returncode}', ok=0))
             try:
                 write_client_confs(name, priv, ip32)
             except Exception as e:
@@ -999,12 +1087,19 @@ def delete(name):
             if target and target.get('public_key'):
                 ep = (_peer_stats('awg0').get(target['public_key']) or {}).get('endpoint')
                 ip = _endpoint_ip(ep)
-                subprocess.run(['awg', 'set', 'awg0', 'peer', target['public_key'], 'remove'],
-                               check=False, timeout=10)
+                # Удаляем из ядра раньше конфига: если не получилось — конфиг
+                # не трогаем, иначе пир останется живым до перезагрузки.
+                r = subprocess.run(['awg', 'set', 'awg0', 'peer', target['public_key'],
+                                    'remove'], capture_output=True, timeout=10)
+                if r.returncode != 0 and _svc_state('awg0') == 'active':
+                    err = (r.stderr or b'').decode(errors='ignore').strip()
+                    return redirect(url_for('index', msg=f'awg не удалил пира: {err[:200] or r.returncode}', ok=0))
                 if ip:
                     with _peer_info_lock:
                         _peer_info.pop(ip, None)
                     _save_peer_info()
+            else:
+                return redirect(url_for('index', msg=f'Пир «{name}» не найден в конфиге', ok=0))
             peers = [p for p in peers if p.get('name') != name]
             rewrite_peers(peers)
             for suffix in ('', '-local'):

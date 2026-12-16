@@ -178,7 +178,8 @@ sudo iptables -t nat -S POSTROUTING | grep MASQUERADE
 - не сохранён NAT (`netfilter-persistent save`);
 - нет policy-rule или `awg-rules.service` не запущен;
 - в таблице 100 нет `default dev awg1`;
-- клиентский DNS недоступен (в конфиге `DNS = 1.1.1.1`).
+- клиентский DNS недоступен (в конфиге клиента `DNS` указывает на резолвер,
+  доступный только через туннель).
 
 ### 4.7. Российские сайты идут через VPN
 
@@ -187,13 +188,20 @@ tail -20 /var/log/ru-routes-update.log
 ip route show table 100 | grep -c 'via 192.168.89.1'
 ```
 
-Если маршрутов мало/нет — обновите вручную:
+Если маршрутов мало/нет — восстановите из локального кэша (сеть не нужна):
 
 ```bash
-sudo flock -n /run/update-ru-routes.lock /usr/local/bin/update-ru-routes.sh
+sudo /usr/local/bin/update-ru-routes.sh --restore
 ```
 
-Причина может быть в недоступности `ipdeny.com`; проверьте
+Список хранится в `/var/lib/ru-routes/ru-aggregated.zone` и переживает
+перезагрузку; `ru-routes.service` применяет его при старте (без сети), поэтому
+таблица 100 не остаётся пустой, даже если туннель/DNS ещё не поднялись.
+Скачивание нового списка делает `ru-routes-refresh.timer` каждые 6 часов
+(и вручную — `update-ru-routes.sh`). При неудачном скачивании применяется
+последний удачный кэш, старые маршруты не удаляются.
+
+Причина сбоя может быть в недоступности `ipdeny.com`; проверьте
 `curl -I https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone`.
 Обновление инкрементальное: неизменённые маршруты не удаляются, поэтому
 RU-трафик не проваливается в VPN. Обычно 1–3 с; полная заливка — только на
@@ -269,25 +277,67 @@ curl -sk -D - -o /dev/null https://192.168.89.245:51821/favicon.ico \
 sudo bash scripts/deploy-panel.sh panel/app.py
 ```
 
+### 4.14. Пропал DNS или у клиентов «нет интернета» при живом RU
+
+Проверьте резолверы роутера:
+
+```bash
+cat /etc/resolv.conf
+getent hosts ya.ru
+```
+
+В этой инсталляции `/etc/resolv.conf` не привязан к туннелю:
+`/etc/resolvconf.conf` задаёт `192.168.89.1` первым и `1.1.1.1` запасным.
+В `awg1.conf` **не должно быть** строки `DNS = ...` — иначе `awg-quick`
+перепишет резолверы эксклюзивно и при падении туннеля DNS умрёт.
+
+Если у клиентов нет интернета, а RU-сайты открываются — смотрите таблицу 100:
+
+```bash
+ip route show table 100 | grep -E '^(default|blackhole)'
+```
+
+Норма: `default dev awg1` + `blackhole default metric 1024`. Если остался
+только blackhole — туннель лежит; трафик клиентов намеренно отбрасывается
+(fail-closed), чтобы не утекал напрямую мимо VPN. Поднимите туннель:
+
+```bash
+sudo systemctl start awg-quick@awg1
+sudo systemctl restart awg-rules
+```
+
 ---
 
 ## 5. Бэкапы
 
-Что важно сохранить:
+Бэкап делает `awg-backup.timer` ежедневно в 03:30 в `/var/backups/awg-router/`
+(14 последних архивов, права `600`). В архив входят конфиги AWG, клиенты,
+iptables, sysctl, юниты, скрипты, панель с сертами и crontab.
+
+```bash
+sudo systemctl start awg-backup.service     # сделать сейчас
+ls -lt /var/backups/awg-router | head
+```
+
+Вывоз с роутера (опционально): создайте `/etc/awg-backup.env`:
+
+```bash
+RSYNC_TARGET=user@backup-host:/backups/awg-router
+```
+
+и настройте SSH-ключ без пароля — архив будет копироваться туда же.
+
+Ручной бэкап (если нужно всё и сразу):
 
 ```bash
 sudo tar czf /root/awg-router-backup-$(date +%F).tgz \
   /etc/amnezia/amneziawg \
-  /etc/systemd/system/awg-web.service \
-  /etc/systemd/system/awg-rules.service \
-  /etc/systemd/system/amneziawg-ensure-module.service \
-  /etc/iptables/rules.v4 \
+  /etc/systemd/system \
+  /etc/iptables \
   /etc/sysctl.d/99-amneziawg-security.conf \
-  /usr/local/bin/update-ru-routes.sh \
-  /usr/local/sbin/amneziawg-ensure-module \
-  /home/pavelilyushin/awg-migration/web/app.py \
-  /home/pavelilyushin/awg-migration/web/web.pass \
-  /home/pavelilyushin/awg-migration/web/certs
+  /etc/resolvconf.conf \
+  /usr/local/bin \
+  /home/pavelilyushin/awg-migration/web
 ```
 
 Восстановление:
@@ -385,19 +435,39 @@ apt-хук сделает это заранее при установке пак
 
 ---
 
-## 10. Мониторинг (опционально)
+## 10. Мониторинг и самовосстановление
 
-Установите health-check и добавьте его в cron:
+`awg-healthcheck.timer` запускает `/usr/local/bin/awg-healthcheck.sh` раз в
+минуту. Проверки и действия:
+
+| Что | Условие | Действие |
+|---|---|---|
+| awg1 | ping через туннель не проходит и handshake не обновился | `restart awg-quick@awg1` + `awg-rules` |
+| awg1 | юнит в `failed` | `start awg-quick@awg1` |
+| таблица 100 | нет `default dev awg1` при живом интерфейсе | `restart awg-rules` |
+| таблица 100 | нет blackhole-страховки | `restart awg-rules` |
+| RU | меньше 1000 маршрутов | `update-ru-routes.sh --restore` |
+| панель | `/healthz` не 200 | `restart awg-web` |
+
+Действия ограничены кулдауном 10 минут на компонент; журнал —
+`/var/log/awg-health.log` (ротация 1 МБ). Остановленный вручную туннель
+healthcheck не воскрешает.
+
+Алерты (опционально): положите исполняемый `/etc/awg-alert.sh`, он получит
+текст первым аргументом. Пример для Telegram:
 
 ```bash
-sudo install -m 0755 scripts/verify.sh /usr/local/bin/verify.sh
+#!/bin/bash
+TOKEN=...; CHAT=...
+curl -s --max-time 5 "https://api.telegram.org/bot$TOKEN/sendMessage" \
+  -d chat_id="$CHAT" -d text="awg-router: $*" >/dev/null
 ```
 
-```cron
-*/15 * * * * /usr/local/bin/verify.sh >/dev/null 2>&1 || logger -t awg-verify "health check failed"
-```
+`scripts/verify.sh` остаётся read-only проверкой для ручного запуска:
 
-Скрипт только читает состояние и не меняет конфигурацию.
+```bash
+sudo bash scripts/verify.sh
+```
 
 ---
 

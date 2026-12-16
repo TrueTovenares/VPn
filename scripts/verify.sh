@@ -16,8 +16,11 @@ bad() { echo "FAIL $1"; fail=$((fail + 1)); }
 code() { curl -sk -o /dev/null -w '%{http_code}' "$@"; }
 
 echo "== Сервисы =="
-for s in awg-quick@awg0 awg-quick@awg1 awg-rules.service awg-web.service; do
+for s in awg-quick@awg0 awg-quick@awg1 awg-rules.service awg-web.service awg-http-redirect.service; do
     if systemctl is-active --quiet "$s"; then ok "$s active"; else bad "$s not active"; fi
+done
+for t in awg-healthcheck.timer awg-backup.timer ru-routes-refresh.timer; do
+    if systemctl is-active --quiet "$t"; then ok "$t active"; else bad "$t not active"; fi
 done
 
 echo "== Интерфейсы =="
@@ -30,6 +33,14 @@ ip rule show 2>/dev/null | grep -q 'from 10.8.0.0/24 lookup awg_foreign' \
     && ok "policy rule 400" || bad "policy rule 400"
 ip route show table 100 2>/dev/null | grep -q '^default dev awg1' \
     && ok "default via awg1 in table 100" || bad "default via awg1 in table 100"
+ip route show table 100 2>/dev/null | grep -q '^blackhole default' \
+    && ok "blackhole-страховка в table 100" || bad "blackhole в table 100 (утечка при обрыве)"
+grep -q '^nameserver 192\.168\.' /etc/resolv.conf 2>/dev/null \
+    && ok "DNS не зависит от туннеля" || bad "в resolv.conf нет LAN-резолвера"
+grep -q '^[[:space:]]*DNS[[:space:]]*=' /etc/amnezia/amneziawg/awg1.conf 2>/dev/null \
+    && bad "в awg1.conf есть DNS= (перезапишет resolv.conf)" || ok "awg1.conf без DNS="
+[ -s /var/lib/ru-routes/ru-aggregated.zone ] \
+    && ok "кэш RU-списка на месте" || bad "нет /var/lib/ru-routes/ru-aggregated.zone"
 iptables -t nat -S POSTROUTING 2>/dev/null | grep -q 'MASQUERADE' \
     && ok "NAT MASQUERADE" || bad "NAT MASQUERADE"
 iptables -t mangle -S FORWARD 2>/dev/null | grep -q 'TCPMSS' \
@@ -39,6 +50,10 @@ RU_COUNT="$(ip route show table 100 2>/dev/null | grep -c 'via ')"
 
 echo "== Панель =="
 [ "$(code "$BASE/")" = "401" ] && ok "no auth -> 401" || bad "no auth -> 401"
+[ "$(code "$BASE/healthz")" = "200" ] && ok "healthz -> 200" || bad "healthz -> 200"
+[ "$(code http://127.0.0.1/)" = "301" ] && ok "HTTP :80 -> 301" || bad "HTTP :80 редирект"
+REDIR="$(curl -s -o /dev/null -w '%{redirect_url}' http://127.0.0.1/ 2>/dev/null || true)"
+case "$REDIR" in https://*:51821/*) ok "редирект на HTTPS-панель" ;; *) bad "редирект ведёт на $REDIR" ;; esac
 if [ -n "$PASS" ]; then
     [ "$(code -u "$PANEL_USER:$PASS" "$BASE/")" = "200" ] \
         && ok "auth -> 200" || bad "auth -> 200"

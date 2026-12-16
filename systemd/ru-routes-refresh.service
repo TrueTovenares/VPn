@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh RU routes (download new list)
+After=network-online.target awg-quick@awg1.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/update-ru-routes.sh
+TimeoutStartSec=600

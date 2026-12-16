@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore RU routes from cache (offline, fast)
+After=network-online.target awg-quick@awg0.service awg-rules.service
+Wants=awg-rules.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/update-ru-routes.sh --restore
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
