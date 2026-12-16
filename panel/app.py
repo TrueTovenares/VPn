@@ -848,6 +848,50 @@ def _period_row(key, label, t, active):
     return {"key": key, "label": label, "active": active,
             "rx": "—", "tx": "—", "span": "нет данных"}
 
+def traffic_series(period="1h"):
+    """Ряды суммарной скорости по всем пирам для графика на главной."""
+    if period not in PERIOD_KEYS:
+        period = "1h"
+    seconds = next(p[2] for p in PERIODS if p[0] == period)
+    now = int(time.time())
+    start = 0 if seconds is None else now - seconds
+    out = []
+    try:
+        conn = _db_connect()
+    except Exception:
+        conn = None
+    if conn:
+        try:
+            for p in parse_peers():
+                pk = p.get("public_key") or ""
+                prow = conn.execute("SELECT id FROM peers WHERE public_key=?", (pk,)).fetchone()
+                if not prow:
+                    continue
+                pid = prow["id"]
+                if seconds is not None and seconds <= 86400:
+                    pts = _peer_raw_rates(conn, pid, start)
+                else:
+                    pts = _peer_hourly_rates(conn, pid, start)
+                pts = _bucket(pts, 90)
+                if not pts:
+                    continue
+                out.append({
+                    "name": p.get("name") or pk[:10],
+                    "pk": pk,
+                    "points": [[int(t), round(rx + tx, 1), round(rx, 1), round(tx, 1)]
+                               for t, rx, tx in pts],
+                })
+        finally:
+            conn.close()
+    allp = [q for p in out for q in p["points"]]
+    return {
+        "period": period,
+        "from": min((q[0] for q in allp), default=now),
+        "to": max((q[0] for q in allp), default=now),
+        "max": max((q[1] for q in allp), default=0),
+        "peers": out,
+    }
+
 def _history_graph(rates, width=800, height=220):
     """SVG-график скорости с подписанными осями (скорость и время)."""
     if len(rates) < 2:
@@ -1170,6 +1214,13 @@ td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:
 .log{background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;padding:8px 10px;font-size:11.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word;margin:0;max-height:220px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .peer-link{color:#2563eb;text-decoration:none;font-weight:600}
 .peer-link:hover{text-decoration:underline}
+.periods{display:flex;gap:6px;flex-wrap:wrap}
+.btn-active{box-shadow:inset 0 0 0 2px rgba(255,255,255,.55)}
+.legend{display:flex;gap:14px;font-size:12px;color:#555;margin-top:8px;flex-wrap:wrap}
+.legend span{cursor:default}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;vertical-align:middle;margin-right:5px}
+.note{color:#666;font-size:12.5px}
+.traffic-tip{position:absolute;pointer-events:none;background:rgba(17,24,39,.92);color:#fff;padding:6px 9px;border-radius:6px;font-size:12px;line-height:1.45;white-space:nowrap;transform:translate(-50%,-110%);z-index:2}
 </style></head><body>
 <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
 <h1 style="flex:1;margin:0 0 5px">AWG Router — Управление клиентами</h1>
@@ -1213,6 +1264,19 @@ td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:
 <button type="submit" class="btn btn-sm">↻ Обновить RU-маршруты</button>
 </form>
 </div>
+</div>
+<h2 style="font-size:1.15rem;margin:20px 0 6px">История скорости</h2>
+<div class="card" id="traffic-card">
+<div class="card-top" style="margin-bottom:8px">
+<div class="periods" id="traffic-periods">
+{% for p in tperiods %}
+<a class="btn btn-sm {{ 'btn-active' if p[0]=='1h' else 'btn-ghost' }}" data-period="{{ p[0] }}" href="#" onclick="setTrafficPeriod('{{ p[0] }}');return false">{{ p[1] }}</a>
+{% endfor %}
+</div>
+<span class="note" id="traffic-summary"></span>
+</div>
+<div id="traffic-chart" style="position:relative"><div class="note">Загрузка…</div></div>
+<div class="legend" id="traffic-legend"></div>
 </div>
 <h2 style="font-size:1.15rem;margin:20px 0 6px">Журнал и проблемы</h2>
 <div class="card" id="logs-card">
@@ -1338,10 +1402,155 @@ async function refreshLogs(){
     if(b){ b.textContent = v.badge_text; b.className = 'badge ' + v.badge_cls; }
   }catch(e){}
 }
+const TRAFFIC_COLORS = ['#2563eb','#f59e0b','#10b981','#ef4444','#8b5cf6','#06b6d4','#f97316','#84cc16','#ec4899','#14b8a6','#eab308','#6366f1'];
+let trafficPeriod = '1h';
+let trafficData = null;
+let trafficCtx = null;
+
+function trafficFmt(v){
+  if(v >= 1048576) return (v/1048576).toFixed(1)+' MiB/с';
+  if(v >= 1024) return (v/1024).toFixed(1)+' KiB/с';
+  return Math.round(v)+' B/с';
+}
+function trafficTime(ts, span){
+  const d = new Date(ts*1000);
+  const hm = String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
+  if(span >= 86400) return d.getDate()+'.'+String(d.getMonth()+1).padStart(2,'0')+' '+hm;
+  if(span >= 3600) return hm;
+  return hm+':'+String(d.getSeconds()).padStart(2,'0');
+}
+function trafficEsc(s){
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function setTrafficPeriod(p){
+  trafficPeriod = p;
+  document.querySelectorAll('#traffic-periods a').forEach(a => {
+    a.className = 'btn btn-sm ' + (a.dataset.period === p ? 'btn-active' : 'btn-ghost');
+  });
+  loadTraffic();
+}
+async function loadTraffic(){
+  try{
+    const r = await fetch('/api/traffic?period='+trafficPeriod, {cache:'no-store'});
+    if(!r.ok) return;
+    trafficData = await r.json();
+    renderTraffic();
+  }catch(e){}
+}
+function renderTraffic(){
+  const host = document.getElementById('traffic-chart');
+  if(!host) return;
+  const legend = document.getElementById('traffic-legend');
+  const summary = document.getElementById('traffic-summary');
+  const peers = (trafficData && trafficData.peers) || [];
+  if(!peers.length){
+    host.innerHTML = '<div class="note">Нет данных за этот период.</div>';
+    legend.innerHTML = ''; summary.textContent = '';
+    trafficCtx = null;
+    return;
+  }
+  const W=800, H=240, L=78, R=12, T=12, B=28;
+  const pw=W-L-R, ph=H-T-B;
+  const all = peers.flatMap(p => p.points);
+  const t0 = Math.min(...all.map(q => q[0])), t1 = Math.max(...all.map(q => q[0]));
+  const span = Math.max(1, t1-t0);
+  const maxv = Math.max(...all.map(q => q[1])) || 1;
+  const X = t => L + pw*(t-t0)/span;
+  const Y = v => T + ph - ph*(v/maxv);
+  const colors = peers.map((_,i) => TRAFFIC_COLORS[i % TRAFFIC_COLORS.length]);
+  trafficCtx = {W, H, L, T, pw, ph, t0, span, maxv, peers, colors};
+
+  let s = '<svg id="traffic-svg" viewBox="0 0 '+W+' '+H+'" style="width:100%;height:auto;display:block">';
+  for(let i=0;i<=4;i++){
+    const v=maxv*i/4, y=Y(v);
+    s += '<line x1="'+L+'" y1="'+y+'" x2="'+(W-R)+'" y2="'+y+'" stroke="currentColor" opacity="0.12"/>'+
+         '<text x="'+(L-6)+'" y="'+(y+3)+'" text-anchor="end" font-size="10" fill="currentColor" opacity="0.55">'+trafficFmt(v)+'</text>';
+  }
+  for(let i=0;i<=4;i++){
+    const t=t0+span*i/4, x=X(t);
+    s += '<line x1="'+x+'" y1="'+T+'" x2="'+x+'" y2="'+(T+ph)+'" stroke="currentColor" opacity="0.07"/>'+
+         '<text x="'+x+'" y="'+(T+ph+15)+'" text-anchor="'+(i===0?'start':i===4?'end':'middle')+'" font-size="10" fill="currentColor" opacity="0.55">'+trafficTime(t, span)+'</text>';
+  }
+  peers.forEach((p,i) => {
+    const pts = p.points.map(q => X(q[0]).toFixed(1)+','+Y(q[1]).toFixed(1)).join(' ');
+    s += '<polyline class="traffic-line" data-i="'+i+'" fill="none" stroke="'+colors[i]+'" stroke-width="1.6" points="'+pts+'"/>';
+  });
+  s += '<line id="traffic-guide" x1="0" y1="'+T+'" x2="0" y2="'+(T+ph)+'" stroke="currentColor" opacity="0.35" stroke-dasharray="3 3" style="display:none"/>';
+  s += '<g id="traffic-dots"></g></svg>';
+  s += '<div class="traffic-tip" id="traffic-tip" style="display:none"></div>';
+  host.innerHTML = s;
+  summary.textContent = peers.length + ' пиров · пик ' + trafficFmt(maxv);
+
+  const cur = peers.map((p,i) => ({i, name:p.name, v: p.points.length ? p.points[p.points.length-1][1] : 0, color: colors[i]}));
+  cur.sort((a,b) => b.v - a.v);
+  legend.innerHTML = cur.map(c => '<span data-i="'+c.i+'"><i style="background:'+c.color+'"></i>'+trafficEsc(c.name)+' · '+trafficFmt(c.v)+'</span>').join('');
+  legend.querySelectorAll('span').forEach(el => {
+    el.addEventListener('pointerenter', () => trafficHighlight(parseInt(el.dataset.i,10)));
+    el.addEventListener('pointerleave', () => trafficHighlight(-1));
+  });
+
+  const svg = document.getElementById('traffic-svg');
+  svg.addEventListener('pointermove', ev => {
+    const rect = svg.getBoundingClientRect();
+    const x = (ev.clientX - rect.left) / rect.width * W;
+    const y = (ev.clientY - rect.top) / rect.height * H;
+    if(x < L || x > W-R || y < T || y > T+ph){ trafficHighlight(-1); return; }
+    const t = t0 + (x - L) / pw * span;
+    let best = null;
+    peers.forEach((p,i) => {
+      let bp = null, bd = Infinity;
+      for(const q of p.points){
+        const d = Math.abs(q[0]-t);
+        if(d < bd){ bd = d; bp = q; }
+      }
+      if(!bp) return;
+      const dist = Math.abs(Y(bp[1]) - y);
+      if(!best || dist < best.dist) best = {i, point: bp, dist};
+    });
+    if(!best || best.dist > 34){ trafficHighlight(-1); return; }
+    trafficHighlight(best.i, best.point);
+  });
+  svg.addEventListener('pointerleave', () => trafficHighlight(-1));
+}
+function trafficHighlight(idx, point){
+  const svg = document.getElementById('traffic-svg');
+  const c = trafficCtx;
+  if(!svg || !c) return;
+  const tip = document.getElementById('traffic-tip');
+  const guide = document.getElementById('traffic-guide');
+  const dots = document.getElementById('traffic-dots');
+  const lines = svg.querySelectorAll('.traffic-line');
+  if(idx < 0){
+    lines.forEach(l => { l.setAttribute('opacity','1'); l.setAttribute('stroke-width','1.6'); });
+    guide.style.display='none'; tip.style.display='none'; dots.innerHTML='';
+    return;
+  }
+  lines.forEach(l => {
+    const i = parseInt(l.dataset.i,10);
+    l.setAttribute('opacity', i===idx ? '1' : '0.15');
+    l.setAttribute('stroke-width', i===idx ? '3' : '1.6');
+  });
+  if(!point) return;
+  const px = c.L + c.pw*(point[0]-c.t0)/c.span;
+  const py = c.T + c.ph - c.ph*(point[1]/c.maxv);
+  guide.setAttribute('x1',px); guide.setAttribute('y1',c.T);
+  guide.setAttribute('x2',px); guide.setAttribute('y2',c.T+c.ph);
+  guide.style.display='';
+  dots.innerHTML = '<circle cx="'+px+'" cy="'+py+'" r="3.5" fill="'+c.colors[idx]+'" stroke="#fff" stroke-width="1"/>';
+  tip.innerHTML = '<b>'+trafficEsc(c.peers[idx].name)+'</b><br>↓ '+trafficFmt(point[2])+' · ↑ '+trafficFmt(point[3])+
+                  '<br><span style="opacity:.7">'+new Date(point[0]*1000).toLocaleTimeString()+'</span>';
+  tip.style.display='';
+  const rect = svg.getBoundingClientRect();
+  tip.style.left = (px / c.W * rect.width) + 'px';
+  tip.style.top = Math.max(44, py / c.H * rect.height) + 'px';
+}
+
 setInterval(refreshStatus, 10000);
 setInterval(refreshPeers, 10000);
 setInterval(refreshRu, 10000);
 setInterval(refreshLogs, 30000);
+loadTraffic();
+setInterval(loadTraffic, 60000);
 </script>
 </body></html>"""
 
@@ -1362,7 +1571,7 @@ def index():
     return render_template_string(TEMPLATE, peers=peers, ext=detect_external(), loc=detect_internal(),
                                   port=get_listen_port(), csrf=CSRF_TOKEN,
                                   ifaces=[iface_status(n) for n in IFACE_SERVICES], ru=ru,
-                                  logs=logs_view(),
+                                  logs=logs_view(), tperiods=[p[:2] for p in PERIODS],
                                   msg=request.args.get('msg'), ok=request.args.get('ok') == '1')
 
 @app.route('/api/status')
@@ -1377,6 +1586,11 @@ def api_ru():
 @app.route('/api/logs')
 def api_logs():
     return Response(json.dumps(logs_view(max_age=5), ensure_ascii=False), mimetype='application/json')
+
+@app.route('/api/traffic')
+def api_traffic():
+    return Response(json.dumps(traffic_series(request.args.get('period', '1h')), ensure_ascii=False),
+                    mimetype='application/json')
 
 @app.post('/update-ru')
 def update_ru():
