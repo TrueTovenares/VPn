@@ -611,7 +611,6 @@ def _ensure_peer_info_thread():
 # и peer_samples (много выборок на пира, внешний ключ + индекс по времени).
 # Храним всё время; длинные периоды агрегируются в SQL по часам.
 PEER_DB = "/var/lib/awg-web/peers.db"
-PEER_HISTORY_FILE = "/var/lib/awg-web/peer-history.json"   # старый JSON-формат, импортируется один раз
 HISTORY_STEP = 120          # минимальный интервал между выборками, сек
 
 PEER_DB_SCHEMA = """
@@ -659,38 +658,8 @@ def _db_connect():
             if not _db_ready:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.executescript(PEER_DB_SCHEMA)
-                _import_legacy_history(conn)
                 _db_ready = True
     return conn
-
-def _import_legacy_history(conn):
-    """Один раз перенести выборки из старого JSON-файла в базу."""
-    try:
-        if conn.execute("SELECT 1 FROM peer_samples LIMIT 1").fetchone():
-            return
-        with open(PEER_HISTORY_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return
-    if not isinstance(data, dict):
-        return
-    for pk, arr in data.items():
-        if not isinstance(arr, list):
-            continue
-        pts = []
-        for x in arr:
-            try:
-                pts.append((int(x[0]), int(x[1]), int(x[2])))
-            except Exception:
-                continue
-        if not pts:
-            continue
-        conn.execute("INSERT OR IGNORE INTO peers(public_key, first_seen, last_seen) VALUES(?,?,?)",
-                     (pk, pts[0][0], pts[-1][0]))
-        row = conn.execute("SELECT id FROM peers WHERE public_key=?", (pk,)).fetchone()
-        conn.executemany("INSERT OR IGNORE INTO peer_samples(peer_id, ts, rx_bytes, tx_bytes) VALUES(?,?,?,?)",
-                         [(row["id"], t, rx, tx) for t, rx, tx in pts])
-    conn.commit()
 
 def _sample_history(stats):
     """Записать текущие счётчики пиров в базу (не чаще HISTORY_STEP)."""
@@ -877,6 +846,7 @@ def traffic_series(period="1h"):
                     continue
                 out.append({
                     "name": p.get("name") or pk[:10],
+                    "named": bool(p.get("name")),
                     "pk": pk,
                     "points": [[int(t), round(rx + tx, 1), round(rx, 1), round(tx, 1)]
                                for t, rx, tx in pts],
@@ -1221,6 +1191,10 @@ td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:
 .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;vertical-align:middle;margin-right:5px}
 .note{color:#666;font-size:12.5px}
 .traffic-tip{position:absolute;pointer-events:none;background:rgba(17,24,39,.92);color:#fff;padding:6px 9px;border-radius:6px;font-size:12px;line-height:1.45;white-space:nowrap;transform:translate(-50%,-110%);z-index:2}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px;z-index:10}
+.modal[hidden]{display:none}
+.modal-card{background:#fff;color:#111;border-radius:12px;padding:16px 18px;max-width:440px;width:100%;box-shadow:0 10px 40px rgba(0,0,0,.3)}
+.modal-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;font-size:16px}
 </style></head><body>
 <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
 <h1 style="flex:1;margin:0 0 5px">AWG Router — Управление клиентами</h1>
@@ -1277,6 +1251,14 @@ td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:
 </div>
 <div id="traffic-chart" style="position:relative"><div class="note">Загрузка…</div></div>
 <div class="legend" id="traffic-legend"></div>
+</div>
+<div id="traffic-modal" class="modal" hidden>
+<div class="modal-card">
+<div class="modal-head"><b id="tm-name"></b><button type="button" class="btn btn-sm btn-ghost" onclick="closeTrafficCard()">✕</button></div>
+<div id="tm-point" class="note" style="margin-bottom:8px"></div>
+<div id="tm-live" style="font-size:13px;line-height:1.6">Загрузка…</div>
+<div style="margin-top:12px"><a id="tm-link" class="btn btn-sm" href="#">Открыть карточку пира</a></div>
+</div>
 </div>
 <h2 style="font-size:1.15rem;margin:20px 0 6px">Журнал и проблемы</h2>
 <div class="card" id="logs-card">
@@ -1487,30 +1469,20 @@ function renderTraffic(){
   legend.querySelectorAll('span').forEach(el => {
     el.addEventListener('pointerenter', () => trafficHighlight(parseInt(el.dataset.i,10)));
     el.addEventListener('pointerleave', () => trafficHighlight(-1));
+    el.addEventListener('click', () => openTrafficCard(parseInt(el.dataset.i,10)));
   });
 
   const svg = document.getElementById('traffic-svg');
   svg.addEventListener('pointermove', ev => {
-    const rect = svg.getBoundingClientRect();
-    const x = (ev.clientX - rect.left) / rect.width * W;
-    const y = (ev.clientY - rect.top) / rect.height * H;
-    if(x < L || x > W-R || y < T || y > T+ph){ trafficHighlight(-1); return; }
-    const t = t0 + (x - L) / pw * span;
-    let best = null;
-    peers.forEach((p,i) => {
-      let bp = null, bd = Infinity;
-      for(const q of p.points){
-        const d = Math.abs(q[0]-t);
-        if(d < bd){ bd = d; bp = q; }
-      }
-      if(!bp) return;
-      const dist = Math.abs(Y(bp[1]) - y);
-      if(!best || dist < best.dist) best = {i, point: bp, dist};
-    });
-    if(!best || best.dist > 34){ trafficHighlight(-1); return; }
+    const best = trafficNearest(ev);
+    if(!best){ trafficHighlight(-1); return; }
     trafficHighlight(best.i, best.point);
   });
   svg.addEventListener('pointerleave', () => trafficHighlight(-1));
+  svg.addEventListener('click', ev => {
+    const best = trafficNearest(ev);
+    if(best) openTrafficCard(best.i, best.point);
+  });
 }
 function trafficHighlight(idx, point){
   const svg = document.getElementById('traffic-svg');
@@ -1544,11 +1516,75 @@ function trafficHighlight(idx, point){
   tip.style.left = (px / c.W * rect.width) + 'px';
   tip.style.top = Math.max(44, py / c.H * rect.height) + 'px';
 }
+function trafficNearest(ev){
+  const c = trafficCtx;
+  const svg = document.getElementById('traffic-svg');
+  if(!c || !svg) return null;
+  const rect = svg.getBoundingClientRect();
+  const x = (ev.clientX - rect.left) / rect.width * c.W;
+  const y = (ev.clientY - rect.top) / rect.height * c.H;
+  if(x < c.L || x > c.W - 12 || y < c.T || y > c.T + c.ph) return null;
+  const t = c.t0 + (x - c.L) / c.pw * c.span;
+  let best = null;
+  c.peers.forEach((p,i) => {
+    let bp = null, bd = Infinity;
+    for(const q of p.points){
+      const d = Math.abs(q[0]-t);
+      if(d < bd){ bd = d; bp = q; }
+    }
+    if(!bp) return;
+    const dist = Math.abs((c.T + c.ph - c.ph*(bp[1]/c.maxv)) - y);
+    if(!best || dist < best.dist) best = {i, point: bp, dist};
+  });
+  if(!best || best.dist > 34) return null;
+  return best;
+}
+async function openTrafficCard(idx, point){
+  const c = trafficCtx;
+  const modal = document.getElementById('traffic-modal');
+  if(!c || !modal) return;
+  const p = c.peers[idx];
+  const pt = point || (p.points.length ? p.points[p.points.length-1] : null);
+  document.getElementById('tm-name').textContent = p.name;
+  document.getElementById('tm-point').innerHTML = pt
+    ? new Date(pt[0]*1000).toLocaleString()+' · ↓ '+trafficFmt(pt[2])+' · ↑ '+trafficFmt(pt[3])
+    : 'Нет данных за выбранный период.';
+  const link = document.getElementById('tm-link');
+  if(p.named){
+    link.href = '/peer/' + encodeURIComponent(p.name);
+    link.style.display = '';
+  }else{
+    link.style.display = 'none';
+  }
+  const live = document.getElementById('tm-live');
+  live.textContent = 'Загрузка…';
+  modal.hidden = false;
+  try{
+    const r = await fetch('/api/peers', {cache:'no-store'});
+    const d = await r.json();
+    const v = d[p.pk];
+    live.innerHTML = v
+      ? 'Endpoint <code>'+trafficEsc(v.endpoint)+'</code><br>Handshake '+trafficEsc(v.handshake)+
+        '<br>Всего ↓ '+trafficEsc(v.rx)+' · ↑ '+trafficEsc(v.tx)
+      : 'Нет живых данных по этому пиру.';
+  }catch(e){
+    live.textContent = 'Нет живых данных по этому пиру.';
+  }
+}
+function closeTrafficCard(){
+  const modal = document.getElementById('traffic-modal');
+  if(modal) modal.hidden = true;
+}
 
 setInterval(refreshStatus, 10000);
 setInterval(refreshPeers, 10000);
 setInterval(refreshRu, 10000);
 setInterval(refreshLogs, 30000);
+const trafficModal = document.getElementById('traffic-modal');
+if(trafficModal){
+  trafficModal.addEventListener('click', ev => { if(ev.target === trafficModal) closeTrafficCard(); });
+}
+document.addEventListener('keydown', ev => { if(ev.key === 'Escape') closeTrafficCard(); });
 loadTraffic();
 setInterval(loadTraffic, 60000);
 </script>
