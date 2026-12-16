@@ -848,25 +848,42 @@ def _period_row(key, label, t, active):
     return {"key": key, "label": label, "active": active,
             "rx": "—", "tx": "—", "span": "нет данных"}
 
-def _history_graph(rates, width=600, height=140, pad=6):
+def _history_graph(rates, width=800, height=220):
+    """SVG-график скорости с подписанными осями (скорость и время)."""
     if len(rates) < 2:
         return None
     maxv = max(max(p[1], p[2]) for p in rates)
     if maxv <= 0:
         return None
-    n = len(rates)
+    left, right, top, bottom = 78, 12, 12, 28
+    pw, ph = width - left - right, height - top - bottom
+    t0, t1 = rates[0][0], rates[-1][0]
+    span = max(1, t1 - t0)
+    def X(t):
+        return left + pw * (t - t0) / span
+    def Y(v):
+        return top + ph - ph * (v / maxv)
     def _poly(idx):
-        pts = []
-        for i, p in enumerate(rates):
-            x = pad + (width - 2 * pad) * i / (n - 1)
-            y = height - pad - (height - 2 * pad) * (p[idx] / maxv)
-            pts.append(f"{x:.1f},{y:.1f}")
-        return " ".join(pts)
-    grid = [round(height - pad - (height - 2 * pad) * frac, 1) for frac in (0.25, 0.5, 0.75)]
-    return {"rx": _poly(1), "tx": _poly(2), "max": _human(maxv) + "/с",
-            "width": width, "height": height, "grid": grid,
-            "from": time.strftime("%d.%m %H:%M", time.localtime(rates[0][0])),
-            "to": time.strftime("%d.%m %H:%M", time.localtime(rates[-1][0]))}
+        return " ".join(f"{X(p[0]):.1f},{Y(p[idx]):.1f}" for p in rates)
+    def _area(idx):
+        pts = " ".join(f"{X(p[0]):.1f},{Y(p[idx]):.1f}" for p in rates)
+        return f"{left:.1f},{top + ph:.1f} {pts} {left + pw:.1f},{top + ph:.1f}"
+    yticks = [{"y": round(Y(maxv * i / 4), 1), "label": _human(maxv * i / 4) + "/с"}
+              for i in range(5)]
+    fmt = "%d.%m %H:%M" if span >= 86400 else ("%H:%M" if span >= 3600 else "%H:%M:%S")
+    xticks = []
+    for i in range(5):
+        t = t0 + span * i / 4
+        xticks.append({"x": round(X(t), 1), "label": time.strftime(fmt, time.localtime(t)),
+                       "anchor": "start" if i == 0 else ("end" if i == 4 else "middle")})
+    return {"rx": _poly(1), "tx": _poly(2),
+            "rx_area": _area(1), "tx_area": _area(2),
+            "max": _human(maxv) + "/с", "width": width, "height": height,
+            "left": left, "right": width - right,
+            "top": top, "bottom": top + ph,
+            "yticks": yticks, "xticks": xticks,
+            "from": time.strftime("%d.%m %H:%M", time.localtime(t0)),
+            "to": time.strftime("%d.%m %H:%M", time.localtime(t1))}
 
 # ================== ЖУРНАЛ И ПРОБЛЕМЫ ==================
 LOG_TAIL_FILES = (
@@ -1609,63 +1626,126 @@ def peer_detail(name, period="24h"):
 
 PEER_TEMPLATE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Пир {{ name }} — AWG Router</title>
 <style>
-body{font-family:-apple-system,system-ui,sans-serif;max-width:920px;margin:20px auto;padding:0 15px;color:#222}
-h1{font-size:1.4rem;border-bottom:2px solid #333;padding-bottom:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-h2{font-size:1.05rem;margin:22px 0 8px}
+:root{--bg:#f5f6f8;--card:#fff;--text:#111827;--muted:#6b7280;--border:#e5e7eb;--chip:#f3f4f6;--accent:#2563eb;--accent2:#f59e0b;--ok:#16a34a;--warn:#d97706;--err:#dc2626}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--text:#e5e7eb;--muted:#9ca3af;--border:#2a2f3a;--chip:#20242d;--accent:#60a5fa;--accent2:#fbbf24;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}}
+*{box-sizing:border-box}
+body{font-family:-apple-system,system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:24px 16px;line-height:1.45}
+.wrap{max-width:980px;margin:0 auto}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+h1{font-size:1.5rem;margin:0 0 4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+h2{font-size:1rem;margin:0 0 12px}
+.topbar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px}
+.topbar .links{display:flex;gap:8px;flex-wrap:wrap}
+.head{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;margin-bottom:16px}
+.sub{color:var(--muted);font-size:13px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px;margin:0 0 16px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
+.tile{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
+.tile-label{color:var(--muted);font-size:12px;margin-bottom:4px}
+.tile-value{font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:0 16px}
+code{background:var(--chip);padding:1px 5px;border-radius:4px;font-size:12.5px;word-break:break-all}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#9ca3af}
+.dot.on{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--err)}
+.hs-ok{color:var(--ok);font-weight:600}.hs-warn{color:var(--warn);font-weight:600}.hs-err{color:var(--err);font-weight:600}.hs-none{color:var(--muted)}
+.badge{display:inline-flex;align-items:center;padding:5px 12px;border-radius:999px;background:var(--chip);font-size:12px;white-space:nowrap}
 table.kv{width:100%;border-collapse:collapse}
-table.kv th,table.kv td{border-bottom:1px solid #eee;padding:6px 4px;font-size:14px;text-align:left;vertical-align:top}
-table.kv th{color:#666;font-weight:500;width:170px}
-code{background:rgba(0,0,0,.05);padding:1px 5px;border-radius:3px;font-size:12.5px;word-break:break-all}
-.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#bbb;margin-right:6px}
-.dot.on{background:#22c55e}.dot.warn{background:#f59e0b}.dot.err{background:#dc2626}
-.hs-ok{color:#15803d;font-weight:600}.hs-warn{color:#b45309;font-weight:600}.hs-err{color:#dc2626;font-weight:600}.hs-none{color:#999}
-.card{border:1px solid #ccc;border-radius:8px;padding:12px 14px;background:#fafafa;margin:10px 0}
-.cards{display:flex;gap:14px;flex-wrap:wrap}
-.cards .card{flex:1 1 300px}
-.btn{display:inline-block;padding:7px 12px;background:#007bff;color:#fff;text-decoration:none;border-radius:4px;border:none;cursor:pointer;font-size:13px}
-.btn:hover{background:#0056b3}
-.btn-danger{background:#dc3545}.btn-danger:hover{background:#a71d2a}
-.btn-sm{padding:4px 9px;font-size:12px}
-a{color:#2563eb}
-form.inline{display:inline-flex;gap:6px;align-items:center;margin:0}
-input[type=text]{padding:4px 8px;border:1px solid #bbb;border-radius:4px;font-size:13px;width:150px}
-.legend{display:flex;gap:16px;font-size:12px;color:#555;margin-top:6px;flex-wrap:wrap}
-.legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:4px}
-.note{color:#666;font-size:12.5px}
-table.files{width:100%;border-collapse:collapse;margin-top:6px}
-table.files th,table.files td{border:1px solid #ddd;padding:6px 8px;font-size:13px;text-align:left}
-table.files th{background:#f0f0f0}
-.periods{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 4px}
-.btn-ghost{background:#e9ecef;color:#333}.btn-ghost:hover{background:#d3d8dd}
-.btn-active{background:#1d4ed8}
-tr.active td{background:#eef4ff;font-weight:600}
+table.kv th,table.kv td{border-bottom:1px solid var(--border);padding:7px 4px;font-size:13.5px;text-align:left;vertical-align:top}
+table.kv tr:last-child th,table.kv tr:last-child td{border-bottom:0}
+table.kv th{color:var(--muted);font-weight:500;width:150px}
+table.files{width:100%;border-collapse:collapse}
+table.files th,table.files td{border-bottom:1px solid var(--border);padding:8px 6px;font-size:13px;text-align:left}
+table.files th{color:var(--muted);font-weight:500}
+table.files tr:last-child td{border-bottom:0}
+tr.active td{background:var(--chip);font-weight:600}
+.btn{display:inline-block;padding:7px 12px;background:var(--accent);color:#fff;text-decoration:none;border-radius:8px;border:none;cursor:pointer;font-size:13px}
+.btn:hover{filter:brightness(.93);text-decoration:none}
+.btn-sm{padding:5px 10px;font-size:12px}
+.btn-ghost{background:var(--chip);color:var(--text)}
+.btn-danger{background:var(--err)}
+.btn-active{box-shadow:inset 0 0 0 2px rgba(255,255,255,.55)}
+.periods{display:flex;gap:6px;flex-wrap:wrap}
+.card-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.card-head h2{margin:0}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--muted);margin-top:8px;flex-wrap:wrap}
+.legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:5px;border-radius:2px}
+.note{color:var(--muted);font-size:12.5px}
+input[type=text]{padding:6px 10px;border:1px solid var(--border);border-radius:8px;font-size:13px;width:150px;background:var(--card);color:var(--text)}
+form.inline{display:inline-flex;gap:8px;align-items:center;margin:0 10px 0 0}
+.configs{display:grid;grid-template-columns:1fr auto;gap:18px;align-items:start}
+@media (max-width:640px){.configs{grid-template-columns:1fr}}
+.file-row{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
+.file-row:last-child{border-bottom:0}
+.file-actions{display:flex;gap:8px}
+.qr{width:170px;height:170px;image-rendering:pixelated;background:#fff;padding:8px;border-radius:12px;border:1px solid var(--border)}
 </style></head><body>
-<p><a href="/">← ко всем клиентам</a></p>
-<h1><span class="dot {{ dot_cls }}"></span>Пир: {{ name }}
-<span class="{{ hs_cls }}" style="font-size:13px;font-weight:500" data-p="hs">{{ handshake }}</span></h1>
+<div class="wrap">
+<div class="topbar">
+<a href="/">← Все клиенты</a>
+<div class="links">
+<a class="btn btn-sm btn-ghost" href="/qr/{{ name|urlencode }}">QR-коды</a>
+<a class="btn btn-sm btn-ghost" href="/config/{{ name|urlencode }}">Скачать .zip</a>
+</div>
+</div>
+
+<div class="head">
+<div>
+<h1><span class="dot {{ dot_cls }}"></span>{{ name }}</h1>
+<div class="sub"><code>{{ ip }}</code> · endpoint <code data-p="endpoint">{{ endpoint }}</code> · MAC <code data-p="mac">{{ mac }}</code></div>
+</div>
+<span class="badge"><span class="{{ hs_cls }}" data-p="hs">{{ handshake }}</span></span>
+</div>
+
+<div class="tiles">
+<div class="tile"><div class="tile-label">Получено ↓</div><div class="tile-value" data-p="rx">{{ rx }}</div></div>
+<div class="tile"><div class="tile-label">Отправлено ↑</div><div class="tile-value" data-p="tx">{{ tx }}</div></div>
+<div class="tile"><div class="tile-label">Скорость ↓</div><div class="tile-value">{{ rate_rx }}</div></div>
+<div class="tile"><div class="tile-label">Скорость ↑</div><div class="tile-value">{{ rate_tx }}</div></div>
+</div>
+
+<div class="card">
+<div class="card-head">
+<h2>История скорости</h2>
 <div class="periods">
 {% for p in periods %}
 <a class="btn btn-sm {{ 'btn-active' if p.active else 'btn-ghost' }}" href="/peer/{{ name|urlencode }}?period={{ p.key }}">{{ p.label }}</a>
 {% endfor %}
 </div>
-<div class="cards">
+</div>
+{% if graph %}
+<svg viewBox="0 0 {{ graph.width }} {{ graph.height }}" style="width:100%;height:auto;display:block">
+{% for y in graph.yticks %}<line x1="{{ graph.left }}" y1="{{ y.y }}" x2="{{ graph.right }}" y2="{{ y.y }}" stroke="currentColor" opacity="0.12" stroke-width="1"/><text x="{{ graph.left - 6 }}" y="{{ y.y + 3 }}" text-anchor="end" font-size="10" fill="currentColor" opacity="0.55">{{ y.label }}</text>{% endfor %}
+{% for x in graph.xticks %}<line x1="{{ x.x }}" y1="{{ graph.top }}" x2="{{ x.x }}" y2="{{ graph.bottom }}" stroke="currentColor" opacity="0.07" stroke-width="1"/><text x="{{ x.x }}" y="{{ graph.bottom + 15 }}" text-anchor="{{ x.anchor }}" font-size="10" fill="currentColor" opacity="0.55">{{ x.label }}</text>{% endfor %}
+<polygon points="{{ graph.rx_area }}" fill="var(--accent)" opacity="0.10"/>
+<polygon points="{{ graph.tx_area }}" fill="var(--accent2)" opacity="0.10"/>
+<polyline fill="none" stroke="var(--accent)" stroke-width="1.6" points="{{ graph.rx }}"/>
+<polyline fill="none" stroke="var(--accent2)" stroke-width="1.6" points="{{ graph.tx }}"/>
+</svg>
+<div class="legend"><span><i style="background:var(--accent)"></i>принято</span><span><i style="background:var(--accent2)"></i>отправлено</span><span>пик {{ graph.max }}</span><span>средний ↓ {{ avg_rx }} / ↑ {{ avg_tx }}</span></div>
+<div class="note">{{ period_label }}: {{ graph.from }} — {{ graph.to }}</div>
+{% else %}
+<div class="note">За период «{{ period_label }}» данных нет: выборки идут раз в ~2 минуты. Выберите период побольше или подождите.</div>
+{% endif %}
+</div>
+
+<div class="grid">
 <div class="card">
-<h2 style="margin-top:0">Сейчас</h2>
-<table class="kv">
-<tr><th>IP в туннеле</th><td><code>{{ ip }}</code></td></tr>
-<tr><th>Endpoint</th><td><code data-p="endpoint">{{ endpoint }}</code></td></tr>
-<tr><th>MAC</th><td><code data-p="mac">{{ mac }}</code></td></tr>
-<tr><th>Handshake</th><td><span class="{{ hs_cls }}" data-p="hs2">{{ handshake }}</span></td></tr>
-<tr><th>Получено ↓</th><td data-p="rx">{{ rx }}</td></tr>
-<tr><th>Отправлено ↑</th><td data-p="tx">{{ tx }}</td></tr>
-<tr><th>Скорость ↓</th><td>{{ rate_rx }}</td></tr>
-<tr><th>Скорость ↑</th><td>{{ rate_tx }}</td></tr>
+<h2>За период</h2>
+<div style="overflow-x:auto">
+<table class="files">
+<tr><th>Период</th><th>Получено ↓</th><th>Отправлено ↑</th><th>Интервал</th></tr>
+{% for row in periods %}
+<tr class="{{ 'active' if row.active else '' }}"><td><a href="/peer/{{ name|urlencode }}?period={{ row.key }}">{{ row.label }}</a></td><td>{{ row.rx }}</td><td>{{ row.tx }}</td><td>{{ row.span }}</td></tr>
+{% endfor %}
 </table>
 </div>
+</div>
 <div class="card">
-<h2 style="margin-top:0">Параметры пира</h2>
+<h2>Параметры</h2>
 <table class="kv">
 <tr><th>Публичный ключ</th><td><code>{{ public_key }}</code></td></tr>
 <tr><th>AllowedIPs</th><td><code>{{ allowed }}</code></td></tr>
@@ -1678,60 +1758,45 @@ tr.active td{background:#eef4ff;font-weight:600}
 </div>
 </div>
 
-<h2>История скорости</h2>
 <div class="card">
-{% if graph %}
-<svg viewBox="0 0 {{ graph.width }} {{ graph.height }}" preserveAspectRatio="none" style="width:100%;height:170px;display:block">
-{% for y in graph.grid %}<line x1="6" y1="{{ y }}" x2="{{ graph.width - 6 }}" y2="{{ y }}" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3 3"/>{% endfor %}
-<polyline fill="none" stroke="#2563eb" stroke-width="1.5" points="{{ graph.rx }}"/>
-<polyline fill="none" stroke="#f59e0b" stroke-width="1.5" points="{{ graph.tx }}"/>
-</svg>
-<div class="legend"><span><i style="background:#2563eb"></i>принято</span><span><i style="background:#f59e0b"></i>отправлено</span><span>пик {{ graph.max }}</span><span>средний ↓ {{ avg_rx }} / ↑ {{ avg_tx }}</span></div>
-<div class="note">{{ period_label }}: {{ graph.from }} — {{ graph.to }}</div>
-{% else %}
-<div class="note">За период «{{ period_label }}» данных нет: выборки идут раз в ~2 минуты. Выберите период побольше или подождите.</div>
-{% endif %}
-</div>
-
-<h2>За период</h2>
-<div style="overflow-x:auto">
-<table class="files">
-<tr><th>Период</th><th>Получено ↓</th><th>Отправлено ↑</th><th>Интервал</th></tr>
-{% for row in periods %}
-<tr class="{{ 'active' if row.active else '' }}"><td><a href="/peer/{{ name|urlencode }}?period={{ row.key }}">{{ row.label }}</a></td><td>{{ row.rx }}</td><td>{{ row.tx }}</td><td>{{ row.span }}</td></tr>
-{% endfor %}
-</table>
-</div>
-
 <h2>Конфиги клиента</h2>
 {% if files %}
-<table class="files">
-<tr><th>Файл</th><th>Размер</th><th>Изменён</th><th>QR</th><th>Скачать</th></tr>
+<div class="configs">
+<div>
 {% for f in files %}
-<tr><td>{{ f.label }}: <code>{{ f.name }}</code></td><td>{{ f.size }} Б</td><td>{{ f.mtime }}</td>
-<td><a class="btn btn-sm" href="/qr/{{ name|urlencode }}/{{ f.kind }}">QR</a></td>
-<td><a class="btn btn-sm" href="/config/{{ name|urlencode }}/{{ f.kind }}">.conf</a></td></tr>
+<div class="file-row">
+<div><b>{{ f.label }}</b> <code>{{ f.name }}</code><div class="note">{{ f.size }} Б · {{ f.mtime }}</div></div>
+<div class="file-actions">
+<a class="btn btn-sm btn-ghost" href="/qr/{{ name|urlencode }}/{{ f.kind }}">QR</a>
+<a class="btn btn-sm" href="/config/{{ name|urlencode }}/{{ f.kind }}">Скачать</a>
+</div>
+</div>
 {% endfor %}
-</table>
-<p style="margin-top:10px"><a class="btn" href="/qr/{{ name|urlencode }}">Открыть QR-страницу</a>
-<a class="btn" href="/config/{{ name|urlencode }}">Скачать оба (.zip)</a></p>
+</div>
+<div>
+<img class="qr" src="/qr/{{ name|urlencode }}/external" alt="QR внешнего конфига">
+<div class="note" style="text-align:center;margin-top:6px">QR внешнего конфига</div>
+</div>
+</div>
 {% else %}
 <div class="note">Файлы конфигов не найдены в {{ clients_dir }}.</div>
 {% endif %}
+</div>
 
-<h2>Действия</h2>
 <div class="card">
+<h2>Действия</h2>
 <form method="post" action="/rename/{{ name|urlencode }}" class="inline">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="text" name="name" value="{{ name }}" maxlength="32" required title="Буквы, цифры, _ и -, до 32 символов">
 <button type="submit" class="btn btn-sm">Переименовать</button>
 </form>
-<form method="post" action="/delete/{{ name|urlencode }}" class="inline" style="margin-left:10px"
+<form method="post" action="/delete/{{ name|urlencode }}" class="inline"
       onsubmit="return confirm('Удалить пира {{ name }}?')">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <button type="submit" class="btn btn-sm btn-danger">Удалить пира</button>
 </form>
 </div>
+
 <script>
 const PK = {{ public_key|tojson }};
 async function refreshPeer(){
@@ -1743,14 +1808,15 @@ async function refreshPeer(){
     if(!v) return;
     const set = (f, val) => { document.querySelectorAll('[data-p="'+f+'"]').forEach(el => el.textContent = val); };
     set('endpoint', v.endpoint); set('mac', v.mac); set('rx', v.rx); set('tx', v.tx);
-    set('hs', v.handshake); set('hs2', v.handshake);
-    document.querySelectorAll('[data-p="hs"],[data-p="hs2"]').forEach(el => el.className = v.hs_cls || '');
-    const dot = document.querySelector('h1 .dot');
+    set('hs', v.handshake);
+    document.querySelectorAll('[data-p="hs"]').forEach(el => el.className = v.hs_cls || '');
+    const dot = document.querySelector('.head .dot');
     if(dot) dot.className = 'dot' + (v.dot_cls ? ' ' + v.dot_cls : '');
   }catch(e){}
 }
 setInterval(refreshPeer, 10000);
 </script>
+</div>
 </body></html>"""
 
 @app.route('/peer/<name>')
