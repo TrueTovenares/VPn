@@ -64,7 +64,7 @@
 | Healthcheck | `awg-healthcheck.timer` (1 мин) | туннель, маршруты, RU, панель; авто-рестарт и алерты |
 | Бэкапы | `awg-backup.timer` (03:30) | `/var/backups/awg-router/*.tgz`, 14 последних |
 | NAT/MSS | `/etc/iptables/rules.v4` | `iptables-persistent`; шаблон — `config/iptables.rules.v4` |
-| Host-firewall | `/etc/iptables/rules.v4` | `INPUT DROP`; 22/51821 — LAN/VPN, UDP 51820 — из интернета |
+| Host-firewall | `/etc/iptables/rules.v4` | `INPUT DROP`; 22/80/51821 — LAN/VPN, UDP 51820 — из интернета |
 | Автообновления | `unattended-upgrades` + `apt-daily-upgrade.timer` | только security, без авторебута |
 | Журнал | `/etc/systemd/journald.conf.d/persistent.conf` | `Storage=persistent`, 200 МБ |
 | Часы | `fake-hwclock-load.service` + `fake-hwclock-save.timer` | восстановление времени без RTC |

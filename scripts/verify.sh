@@ -53,8 +53,8 @@ iptables -S INPUT 2>/dev/null | head -1 | grep -q '^-P INPUT DROP' \
     && ok "INPUT policy DROP" || bad "INPUT policy (не DROP)"
 iptables -S INPUT 2>/dev/null | grep -q -- '--dport 51820 -j ACCEPT' \
     && ok "UDP 51820 открыт" || bad "UDP 51820 закрыт"
-iptables -S INPUT 2>/dev/null | grep -q 'dports 22,51821' \
-    && ok "22/51821 только LAN/VPN" || bad "22/51821 не ограничены"
+iptables -S INPUT 2>/dev/null | grep -q 'dports 22,80,51821' \
+    && ok "22/80/51821 только LAN/VPN" || bad "22/80/51821 не ограничены"
 nft list ruleset 2>/dev/null | grep -q 'f2b-table' \
     && ok "fail2ban nftables активен" || true
 fail2ban-client status sshd >/dev/null 2>&1 \
