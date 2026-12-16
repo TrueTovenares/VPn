@@ -48,6 +48,32 @@ iptables -t mangle -S FORWARD 2>/dev/null | grep -q 'TCPMSS' \
 RU_COUNT="$(ip route show table 100 2>/dev/null | grep -c 'via ')"
 [ "$RU_COUNT" -gt 1000 ] && ok "RU routes: $RU_COUNT" || bad "RU routes: $RU_COUNT (мало)"
 
+echo "== Firewall =="
+iptables -S INPUT 2>/dev/null | head -1 | grep -q '^-P INPUT DROP' \
+    && ok "INPUT policy DROP" || bad "INPUT policy (не DROP)"
+iptables -S INPUT 2>/dev/null | grep -q -- '--dport 51820 -j ACCEPT' \
+    && ok "UDP 51820 открыт" || bad "UDP 51820 закрыт"
+iptables -S INPUT 2>/dev/null | grep -q 'dports 22,51821' \
+    && ok "22/51821 только LAN/VPN" || bad "22/51821 не ограничены"
+nft list ruleset 2>/dev/null | grep -q 'f2b-table' \
+    && ok "fail2ban nftables активен" || true
+fail2ban-client status sshd >/dev/null 2>&1 \
+    && ok "fail2ban jail sshd" || bad "fail2ban jail не отвечает"
+grep -q '^banaction *= *nftables' /etc/fail2ban/jail.d/amneziawg.conf 2>/dev/null \
+    && ok "jail banaction=nftables" || bad "fail2ban всё ещё смотрит в ufw"
+
+echo "== Обновления и время =="
+systemctl is-enabled --quiet unattended-upgrades.service \
+    && ok "unattended-upgrades включён" || bad "unattended-upgrades выключен"
+grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null \
+    && ok "автообновления включены" || bad "нет 20auto-upgrades"
+grep -q 'Automatic-Reboot "false"' /etc/apt/apt.conf.d/52awg-unattended.conf 2>/dev/null \
+    && ok "авторебут выключен" || bad "авторебут не выключен"
+systemctl is-enabled --quiet fake-hwclock-load.service \
+    && ok "часы восстанавливаются при старте" || bad "fake-hwclock не включён"
+grep -q '^Storage=persistent' /etc/systemd/journald.conf.d/persistent.conf 2>/dev/null \
+    && ok "журнал persistent" || bad "журнал не persistent"
+
 echo "== Панель =="
 [ "$(code "$BASE/")" = "401" ] && ok "no auth -> 401" || bad "no auth -> 401"
 [ "$(code "$BASE/healthz")" = "200" ] && ok "healthz -> 200" || bad "healthz -> 200"

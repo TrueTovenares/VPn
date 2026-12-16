@@ -306,6 +306,19 @@ sudo systemctl start awg-quick@awg1
 sudo systemctl restart awg-rules
 ```
 
+### 4.15. После смены LAN пропал SSH/панель
+
+Firewall разрешает `22` и `51821` только из `192.168.89.0/24` и `10.8.0.0/24`.
+Если LAN переехал, добавьте новую подсеть (с консоли или через VPN):
+
+```bash
+sudo iptables -I INPUT 5 -s 192.168.88.0/24 -p tcp -m multiport --dports 22,51821 -j ACCEPT
+sudo netfilter-persistent save
+```
+
+Проверка перед сохранением — `sudo iptables -S INPUT`. Не сохраняйте правила,
+пока не убедились, что SSH с нового адреса работает.
+
 ---
 
 ## 5. Бэкапы
@@ -416,10 +429,23 @@ sudo systemctl restart awg-web.service
 
 ## 9. Обновление системы
 
+Security-обновления ставятся автоматически (`unattended-upgrades`, раз в сутки),
+авторебут выключен. Ядро и остальное — вручную:
+
 ```bash
 sudo apt update
 sudo apt full-upgrade -y
 sudo reboot
+```
+
+Часы при загрузке восстанавливаются из `/etc/fake-hwclock.data` (RTC нет),
+затем `systemd-timesyncd` синхронизирует их по NTP. Журнал хранится в
+`/var/log/journal` (`Storage=persistent`, до 200 МБ), поэтому после перезагрузки
+доступна история прошлых загрузок:
+
+```bash
+journalctl --list-boots
+journalctl -b -1 -p warning
 ```
 
 После перезагрузки проверьте:
@@ -473,11 +499,28 @@ sudo bash scripts/verify.sh
 
 ## 11. Безопасность
 
+- **Host-firewall включён**: `INPUT DROP`, SSH `22` и панель `51821` — только из
+  `192.168.89.0/24` и VPN `10.8.0.0/24`, UDP `51820` — из интернета (клиенты),
+  `FORWARD` — только из `10.8.0.0/24`. Шаблон: `config/iptables.rules.v4`.
+  Если поменялся LAN — обновите правила, иначе потеряете SSH:
+
+  ```bash
+  sudo iptables -S INPUT
+  sudo netfilter-persistent save
+  ```
+
+- **fail2ban** банит через nftables (`banaction = nftables`); старый `ufw`-
+  бэкенд не работал, потому что ufw удалён.
+- `unattended-upgrades` ставит только security-обновления; авторебут выключен
+  (`Automatic-Reboot "false"`), ядро применяется после ручной перезагрузки.
+- Панель пока работает от `root` — это известное ограничение; вынос в
+  отдельного пользователя с sudoers — следующий шаг.
 - Панель не публикуйте в интернет; доступ — из LAN или через VPN.
 - Пароль — длинный, уникальный; файл `web.pass` — `600`.
 - TLS самоподписанный: это защищает канал от пассивного прослушивания,
   но не от подмены. Для строгой проверки добавьте свой CA в доверенные.
 - Приватные ключи (`awg0.conf`, `awg1.conf`, `clients/*.conf`,
   `certs/server.key`) — только `600`, владелец `root`/`pavelilyushin`.
-- Регулярно обновляйте систему и AmneziaWG.
+- Старые артефакты установщика из `/root/awg` упакованы в
+  `/root/awg-installer-archive-*.tgz` (`600`).
 - Бэкапы содержат секреты — храните их зашифрованными.

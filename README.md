@@ -63,7 +63,11 @@
 | RU: восстановление и обновление | `ru-routes.service` + `ru-routes-refresh.timer` | `--restore` из кэша при старте, скачивание каждые 6 ч |
 | Healthcheck | `awg-healthcheck.timer` (1 мин) | туннель, маршруты, RU, панель; авто-рестарт и алерты |
 | Бэкапы | `awg-backup.timer` (03:30) | `/var/backups/awg-router/*.tgz`, 14 последних |
-| NAT/MSS | `/etc/iptables/rules.v4` | `iptables-persistent` |
+| NAT/MSS | `/etc/iptables/rules.v4` | `iptables-persistent`; шаблон — `config/iptables.rules.v4` |
+| Host-firewall | `/etc/iptables/rules.v4` | `INPUT DROP`; 22/51821 — LAN/VPN, UDP 51820 — из интернета |
+| Автообновления | `unattended-upgrades` + `apt-daily-upgrade.timer` | только security, без авторебута |
+| Журнал | `/etc/systemd/journald.conf.d/persistent.conf` | `Storage=persistent`, 200 МБ |
+| Часы | `fake-hwclock-load.service` + `fake-hwclock-save.timer` | восстановление времени без RTC |
 | Sysctl | `/etc/sysctl.d/99-amneziawg-security.conf` | `ip_forward=1`, `rp_filter=2`, BBR и др. |
 | DKMS-модуль | `amneziawg` + `amneziawg-ensure-module.service` | пересборка после обновления ядра |
 | Кэши панели | `/var/lib/awg-web/` | последний внешний IP, MAC пиров |
