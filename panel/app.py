@@ -745,8 +745,18 @@ LOG_TAIL_FILES = (
     ("ru-routes", "/var/log/ru-routes-update.log"),
 )
 LOG_LINE_MAX = 220
+# Безобидные сообщения, которые journal пишет с приоритетом err: udev
+# ругается на отсутствующий label в ALSA-правилах при каждой загрузке.
+JOURNAL_NOISE_RE = re.compile(r"has no matching label, ignoring", re.I)
 _logs_cache = {"ts": 0.0, "data": None}
 _logs_lock = threading.Lock()
+
+def _looks_like_error(line):
+    """Похоже ли на настоящую ошибку (а не «failed 0» или «не рестартим»)."""
+    if re.search(r"\bfailed\s+0\b", line, re.I):
+        return False
+    return bool(re.search(r"\bERROR\b|\bCRITICAL\b|Traceback|\bfailed\b|\bfailure\b|ошибк|не удалось",
+                          line, re.I))
 
 def _tail_lines(path, n=4):
     try:
@@ -785,7 +795,10 @@ def _journal_errors(n=10):
         m = re.match(r"^\S+\s+\S+\s+([^:]+):\s?(.*)$", line)
         unit, msg = (m.group(1), m.group(2)) if m else ("", line)
         unit = re.sub(r"\[\d+\]$", "", unit).strip()
-        key = (unit, msg.strip()[:LOG_LINE_MAX])
+        msg = msg.strip()
+        if JOURNAL_NOISE_RE.search(msg):
+            continue
+        key = (unit, msg[:LOG_LINE_MAX])
         if key in grouped:
             grouped[key] += 1
         else:
@@ -804,7 +817,7 @@ def _logs_view_uncached():
     tail_err = False
     for label, path in LOG_TAIL_FILES:
         lines = _tail_lines(path)
-        if any(re.search(r"error|fail|ошиб", ln, re.I) for ln in lines):
+        if any(_looks_like_error(ln) for ln in lines):
             tail_err = True
         tails.append({"label": label, "text": "\n".join(lines) if lines else "—"})
     if failed:
@@ -1094,13 +1107,12 @@ td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:
 <h2 style="font-size:1.15rem;margin:20px 0 6px">Журнал и проблемы</h2>
 <div class="card" id="logs-card">
 <div class="card-top"><b class="card-name">Сервер</b><span class="badge {{ logs.badge_cls }}" data-f="logs-badge">{{ logs.badge_text }}</span></div>
-<table class="kv">
-<tr><th>Сбойные юниты</th><td data-f="logs-failed">{{ logs.failed_text }}</td></tr>
+<div style="font-size:13px;margin:2px 0 8px">Сбойные юниты: <b data-f="logs-failed">{{ logs.failed_text }}</b></div>
 {% for t in logs.tails %}
-<tr><th>{{ t.label }}</th><td><pre class="log">{{ t.text }}</pre></td></tr>
+<div style="font-size:13px;color:#666;margin:8px 0 3px">{{ t.label }}</div>
+<pre class="log">{{ t.text }}</pre>
 {% endfor %}
-</table>
-<div style="font-size:13px;color:#666;margin:8px 0 4px">Ошибки в журнале (текущая загрузка)</div>
+<div style="font-size:13px;color:#666;margin:8px 0 3px">Ошибки в журнале (текущая загрузка)</div>
 <pre class="log" data-f="logs-journal">{{ logs.journal_text }}</pre>
 </div>
 <div class="info">
