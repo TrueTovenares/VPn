@@ -1,5 +1,5 @@
 import os, re, json, secrets, subprocess, fcntl, hmac, hashlib, time, threading, io, zipfile
-import ipaddress, shutil, tempfile
+import ipaddress, shutil, tempfile, sqlite3
 from collections import defaultdict, deque
 from flask import Flask, request, redirect, url_for, send_file, Response, abort, render_template_string
 from werkzeug.serving import WSGIRequestHandler
@@ -595,7 +595,6 @@ def _peer_info_loop():
         try:
             stats = refresh_peer_info()
             _sample_history(stats)
-            _save_history()
         except Exception: pass
         time.sleep(45)
 
@@ -606,88 +605,136 @@ def _ensure_peer_info_thread():
         _peer_info_thread = threading.Thread(target=_peer_info_loop, daemon=True)
         _peer_info_thread.start()
 
-# ================== ИСТОРИЯ ТРАФИКА ПИРОВ ==================
-# Раз в ~2 минуты снимаем накопительные счётчики rx/tx из `awg show dump` и
-# храним сутки. Из разницы соседних выборок получаются скорость и график на
-# странице пира. Счётчики сбрасываются при рестарте интерфейса — такие точки
-# распознаются по уменьшению значения и начинают ряд заново.
-PEER_HISTORY_FILE = "/var/lib/awg-web/peer-history.json"
+# ================== ИСТОРИЯ ТРАФИКА ПИРОВ (SQLite) ==================
+# Выборки счётчиков awg лежат в /var/lib/awg-web/peers.db и переживают
+# перезапуски панели и роутера. Схема типовая: peers (один пир = одна строка)
+# и peer_samples (много выборок на пира, внешний ключ + индекс по времени).
+# Храним всё время; длинные периоды агрегируются в SQL по часам.
+PEER_DB = "/var/lib/awg-web/peers.db"
+PEER_HISTORY_FILE = "/var/lib/awg-web/peer-history.json"   # старый JSON-формат, импортируется один раз
 HISTORY_STEP = 120          # минимальный интервал между выборками, сек
-HISTORY_MAX = 720          # 24 часа при шаге 2 минуты
-HISTORY_SAVE_EVERY = 300    # не чаще раза в 5 минут пишем на SD-карту
-_history = {}
-_history_lock = threading.Lock()
-_history_loaded = False
-_history_last_save = 0.0
 
-def _load_history():
-    global _history_loaded
-    with _history_lock:
-        if _history_loaded:
-            return
-        _history_loaded = True
+PEER_DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS peers (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    public_key TEXT    NOT NULL UNIQUE,
+    name       TEXT,
+    first_seen INTEGER NOT NULL,
+    last_seen  INTEGER
+);
+CREATE TABLE IF NOT EXISTS peer_samples (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    peer_id  INTEGER NOT NULL REFERENCES peers(id) ON DELETE CASCADE,
+    ts       INTEGER NOT NULL,
+    rx_bytes INTEGER NOT NULL,
+    tx_bytes INTEGER NOT NULL,
+    UNIQUE(peer_id, ts)
+);
+CREATE INDEX IF NOT EXISTS peer_samples_peer_ts ON peer_samples(peer_id, ts);
+"""
+
+PERIODS = (
+    ("1h", "1 час", 3600),
+    ("6h", "6 часов", 6 * 3600),
+    ("24h", "24 часа", 86400),
+    ("7d", "7 дней", 7 * 86400),
+    ("30d", "30 дней", 30 * 86400),
+    ("all", "всё время", None),
+)
+PERIOD_KEYS = {p[0] for p in PERIODS}
+
+_db_lock = threading.Lock()
+_db_ready = False
+
+def _db_connect():
+    """Соединение с базой статистики; при первом вызове создаёт схему."""
+    global _db_ready
+    os.makedirs(os.path.dirname(PEER_DB), mode=0o700, exist_ok=True)
+    conn = sqlite3.connect(PEER_DB, timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=15000")
+    if not _db_ready:
+        with _db_lock:
+            if not _db_ready:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(PEER_DB_SCHEMA)
+                _import_legacy_history(conn)
+                _db_ready = True
+    return conn
+
+def _import_legacy_history(conn):
+    """Один раз перенести выборки из старого JSON-файла в базу."""
     try:
+        if conn.execute("SELECT 1 FROM peer_samples LIMIT 1").fetchone():
+            return
         with open(PEER_HISTORY_FILE, encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
         return
     if not isinstance(data, dict):
         return
-    cutoff = time.time() - HISTORY_MAX * HISTORY_STEP
-    clean = {}
     for pk, arr in data.items():
         if not isinstance(arr, list):
             continue
         pts = []
-        for x in arr[-HISTORY_MAX:]:
+        for x in arr:
             try:
-                t, rx, tx = int(x[0]), int(x[1]), int(x[2])
+                pts.append((int(x[0]), int(x[1]), int(x[2])))
             except Exception:
                 continue
-            if t >= cutoff:
-                pts.append([t, rx, tx])
-        if pts:
-            clean[pk] = sorted(pts)
-    with _history_lock:
-        _history.update(clean)
-
-def _save_history(force=False):
-    global _history_last_save
-    now = time.time()
-    with _history_lock:
-        if not force and now - _history_last_save < HISTORY_SAVE_EVERY:
-            return
-        _history_last_save = now
-        data = json.dumps(_history, separators=(",", ":"))
-    try:
-        _atomic_write(PEER_HISTORY_FILE, data, mode=0o600)
-    except Exception:
-        pass
+        if not pts:
+            continue
+        conn.execute("INSERT OR IGNORE INTO peers(public_key, first_seen, last_seen) VALUES(?,?,?)",
+                     (pk, pts[0][0], pts[-1][0]))
+        row = conn.execute("SELECT id FROM peers WHERE public_key=?", (pk,)).fetchone()
+        conn.executemany("INSERT OR IGNORE INTO peer_samples(peer_id, ts, rx_bytes, tx_bytes) VALUES(?,?,?,?)",
+                         [(row["id"], t, rx, tx) for t, rx, tx in pts])
+    conn.commit()
 
 def _sample_history(stats):
-    _load_history()
+    """Записать текущие счётчики пиров в базу (не чаще HISTORY_STEP)."""
     now = int(time.time())
-    with _history_lock:
-        for pk, s in stats.items():
-            arr = _history.setdefault(pk, [])
-            if arr and now - arr[-1][0] < HISTORY_STEP:
-                continue
-            if arr and (s["rx"] < arr[-1][1] or s["tx"] < arr[-1][2]):
-                arr.clear()      # интерфейс перезапущен, счётчики обнулились
-            arr.append([now, s["rx"], s["tx"]])
-            if len(arr) > HISTORY_MAX:
-                del arr[:-HISTORY_MAX]
-
-def _history_for(pk):
-    _load_history()
-    with _history_lock:
-        return [tuple(x) for x in _history.get(pk, [])]
+    try:
+        conn = _db_connect()
+    except Exception:
+        return
+    try:
+        with conn:
+            for pk, s in stats.items():
+                row = conn.execute("SELECT id FROM peers WHERE public_key=?", (pk,)).fetchone()
+                if row:
+                    peer_id = row["id"]
+                else:
+                    peer_id = conn.execute("INSERT INTO peers(public_key, first_seen) VALUES(?,?)",
+                                           (pk, now)).lastrowid
+                last = conn.execute("SELECT ts FROM peer_samples WHERE peer_id=? ORDER BY ts DESC LIMIT 1",
+                                    (peer_id,)).fetchone()
+                if last and now - last["ts"] < HISTORY_STEP:
+                    continue
+                # При сбросе счётчиков (рестарт интерфейса) значение просто
+                # уменьшится — при подсчёте разниц такие интервалы отбрасываются.
+                conn.execute("INSERT OR IGNORE INTO peer_samples(peer_id, ts, rx_bytes, tx_bytes) VALUES(?,?,?,?)",
+                             (peer_id, now, int(s["rx"]), int(s["tx"])))
+                conn.execute("UPDATE peers SET last_seen=? WHERE id=?", (now, peer_id))
+    except Exception:
+        pass
+    finally:
+        conn.close()
 
 def _drop_history(pk):
-    _load_history()
-    with _history_lock:
-        _history.pop(pk, None)
-    _save_history(force=True)
+    """Удалить статистику пира (только при явном удалении пира)."""
+    try:
+        conn = _db_connect()
+    except Exception:
+        return
+    try:
+        with conn:
+            conn.execute("DELETE FROM peers WHERE public_key=?", (pk,))
+    except Exception:
+        pass
+    finally:
+        conn.close()
 
 def _history_rates(arr):
     out = []
@@ -701,24 +748,105 @@ def _history_rates(arr):
         out.append((t1, dr / dt, dx / dt))
     return out
 
-def _history_window(arr, window):
-    if len(arr) < 2:
-        return None
-    last = arr[-1][0]
-    pts = [p for p in arr if last - p[0] <= window]
-    if len(pts) < 2:
-        return None
-    rx = tx = 0
-    for (t0, r0, x0), (t1, r1, x1) in zip(pts, pts[1:]):
-        if r1 >= r0: rx += r1 - r0
-        if x1 >= x0: tx += x1 - x0
-    return {"rx": rx, "tx": tx, "span": pts[-1][0] - pts[0][0]}
+# Разницы соседних выборок: первая строка окна берётся на одну выборку раньше,
+# чтобы интервал на границе периода не потерялся. Отрицательные разницы
+# (сброс счётчиков после рестарта) не суммируются.
+_DELTA_CTE = """
+WITH base AS (
+    SELECT ts, rx_bytes, tx_bytes FROM (
+        SELECT ts, rx_bytes, tx_bytes FROM peer_samples
+         WHERE peer_id = :pid AND ts <= :start ORDER BY ts DESC LIMIT 1
+    )
+    UNION ALL
+    SELECT ts, rx_bytes, tx_bytes FROM peer_samples
+     WHERE peer_id = :pid AND ts > :start
+),
+s AS (
+    SELECT ts, rx_bytes, tx_bytes,
+           LAG(ts) OVER (ORDER BY ts) AS pts,
+           LAG(rx_bytes) OVER (ORDER BY ts) AS prx,
+           LAG(tx_bytes) OVER (ORDER BY ts) AS ptx
+      FROM base
+)
+"""
 
-def _window_view(arr, window):
-    w = _history_window(arr, window)
-    if not w:
+def _peer_totals(conn, peer_id, start):
+    row = conn.execute(_DELTA_CTE + """
+        SELECT COALESCE(SUM(CASE WHEN rx_bytes >= prx THEN rx_bytes - prx ELSE 0 END), 0) AS rx,
+               COALESCE(SUM(CASE WHEN tx_bytes >= ptx THEN tx_bytes - ptx ELSE 0 END), 0) AS tx,
+               COUNT(*) AS n, MIN(ts) AS t0, MAX(ts) AS t1
+          FROM s WHERE pts IS NOT NULL
+    """, {"pid": peer_id, "start": start}).fetchone()
+    return dict(row)
+
+def _peer_raw_rates(conn, peer_id, start):
+    """Точки скорости из сырых выборок (короткие периоды)."""
+    prev = conn.execute(
+        "SELECT ts, rx_bytes, tx_bytes FROM peer_samples WHERE peer_id=? AND ts<=? ORDER BY ts DESC LIMIT 1",
+        (peer_id, start)).fetchone()
+    rows = conn.execute(
+        "SELECT ts, rx_bytes, tx_bytes FROM peer_samples WHERE peer_id=? AND ts>? ORDER BY ts",
+        (peer_id, start)).fetchall()
+    arr = ([tuple(prev)] if prev else []) + [(r["ts"], r["rx_bytes"], r["tx_bytes"]) for r in rows]
+    return _history_rates(arr)
+
+def _peer_hourly_rates(conn, peer_id, start):
+    """Почасовые суммы из SQL (длинные периоды): средняя скорость за час."""
+    rows = conn.execute(_DELTA_CTE + """
+        SELECT (ts / 3600) * 3600 AS h,
+               SUM(CASE WHEN rx_bytes >= prx THEN rx_bytes - prx ELSE 0 END) AS rx,
+               SUM(CASE WHEN tx_bytes >= ptx THEN tx_bytes - ptx ELSE 0 END) AS tx,
+               MAX(ts) - MIN(pts) AS secs
+          FROM s WHERE pts IS NOT NULL GROUP BY h ORDER BY h
+    """, {"pid": peer_id, "start": start}).fetchall()
+    out = []
+    for r in rows:
+        secs = r["secs"] or 0
+        if secs > 0:
+            out.append((r["h"] + 1800, (r["rx"] or 0) / secs, (r["tx"] or 0) / secs))
+    return out
+
+def _period_rates(conn, peer_id, period):
+    seconds = next(p[2] for p in PERIODS if p[0] == period)
+    start = 0 if seconds is None else int(time.time()) - seconds
+    if seconds is not None and seconds <= 86400:
+        return _peer_raw_rates(conn, peer_id, start)
+    return _peer_hourly_rates(conn, peer_id, start)
+
+def _bucket(points, max_points=120):
+    """Слить соседние точки, чтобы график оставался читаемым."""
+    n = len(points)
+    if n <= max_points:
+        return points
+    size = (n + max_points - 1) // max_points
+    out = []
+    for i in range(0, n, size):
+        chunk = points[i:i + size]
+        out.append((chunk[-1][0],
+                    sum(p[1] for p in chunk) / len(chunk),
+                    sum(p[2] for p in chunk) / len(chunk)))
+    return out
+
+def _live_rate(conn, peer_id, sample, now):
+    """Скорость «сейчас»: живой счётчик минус последняя выборка в базе."""
+    if not sample:
         return None
-    return {"rx": _human(w["rx"]), "tx": _human(w["tx"]), "span": _ru_dur(w["span"])}
+    last = conn.execute("SELECT ts, rx_bytes, tx_bytes FROM peer_samples WHERE peer_id=? ORDER BY ts DESC LIMIT 1",
+                        (peer_id,)).fetchone()
+    if not last:
+        return None
+    dt = now - last["ts"]
+    if dt <= 0 or sample["rx"] < last["rx_bytes"] or sample["tx"] < last["tx_bytes"]:
+        return None
+    return ((sample["rx"] - last["rx_bytes"]) / dt, (sample["tx"] - last["tx_bytes"]) / dt)
+
+def _period_row(key, label, t, active):
+    if t["n"] and t["t1"] and t["t1"] > t["t0"]:
+        return {"key": key, "label": label, "active": active,
+                "rx": _human(t["rx"]), "tx": _human(t["tx"]),
+                "span": _ru_dur(t["t1"] - t["t0"])}
+    return {"key": key, "label": label, "active": active,
+            "rx": "—", "tx": "—", "span": "нет данных"}
 
 def _history_graph(rates, width=600, height=140, pad=6):
     if len(rates) < 2:
@@ -734,8 +862,9 @@ def _history_graph(rates, width=600, height=140, pad=6):
             y = height - pad - (height - 2 * pad) * (p[idx] / maxv)
             pts.append(f"{x:.1f},{y:.1f}")
         return " ".join(pts)
+    grid = [round(height - pad - (height - 2 * pad) * frac, 1) for frac in (0.25, 0.5, 0.75)]
     return {"rx": _poly(1), "tx": _poly(2), "max": _human(maxv) + "/с",
-            "width": width, "height": height,
+            "width": width, "height": height, "grid": grid,
             "from": time.strftime("%d.%m %H:%M", time.localtime(rates[0][0])),
             "to": time.strftime("%d.%m %H:%M", time.localtime(rates[-1][0]))}
 
@@ -744,10 +873,6 @@ LOG_TAIL_FILES = (
     ("awg-health", "/var/log/awg-health.log"),
     ("ru-routes", "/var/log/ru-routes-update.log"),
 )
-LOG_LINE_MAX = 220
-# Безобидные сообщения, которые journal пишет с приоритетом err: udev
-# ругается на отсутствующий label в ALSA-правилах при каждой загрузке.
-JOURNAL_NOISE_RE = re.compile(r"has no matching label, ignoring", re.I)
 _logs_cache = {"ts": 0.0, "data": None}
 _logs_lock = threading.Lock()
 
@@ -781,38 +906,8 @@ def _failed_units():
             units.append(parts[0])
     return units
 
-def _journal_errors(n=10):
-    """Последние ошибки журнала текущей загрузки, сгруппированные по тексту."""
-    r = _run(["journalctl", "-b", "-p", "err", "--no-pager", "-o", "short-iso",
-              "-n", str(n * 4)], timeout=8)
-    if not r or r.returncode != 0:
-        return []
-    grouped, order = {}, []
-    for line in (r.stdout or b"").decode(errors="ignore").splitlines():
-        line = line.strip()
-        if not line or line.startswith("-- "):
-            continue
-        m = re.match(r"^\S+\s+\S+\s+([^:]+):\s?(.*)$", line)
-        unit, msg = (m.group(1), m.group(2)) if m else ("", line)
-        unit = re.sub(r"\[\d+\]$", "", unit).strip()
-        msg = msg.strip()
-        if JOURNAL_NOISE_RE.search(msg):
-            continue
-        key = (unit, msg[:LOG_LINE_MAX])
-        if key in grouped:
-            grouped[key] += 1
-        else:
-            grouped[key] = 1
-            order.append(key)
-    out = []
-    for unit, msg in order[:n]:
-        cnt = grouped[(unit, msg)]
-        out.append((f"{unit}: {msg}" if unit else msg) + (f" (×{cnt})" if cnt > 1 else ""))
-    return out
-
 def _logs_view_uncached():
     failed = _failed_units()
-    journal = _journal_errors()
     tails = []
     tail_err = False
     for label, path in LOG_TAIL_FILES:
@@ -822,15 +917,13 @@ def _logs_view_uncached():
         tails.append({"label": label, "text": "\n".join(lines) if lines else "—"})
     if failed:
         badge_cls, badge_text = "err", "есть сбои"
-    elif journal or tail_err:
+    elif tail_err:
         badge_cls, badge_text = "warn", "есть ошибки"
     else:
         badge_cls, badge_text = "ok", "чисто"
     return {
         "failed": failed,
         "failed_text": ", ".join(failed) if failed else "нет",
-        "journal": journal,
-        "journal_text": "\n".join(journal) if journal else "ошибок нет",
         "tails": tails,
         "badge_cls": badge_cls,
         "badge_text": badge_text,
@@ -1112,8 +1205,6 @@ td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:
 <div style="font-size:13px;color:#666;margin:8px 0 3px">{{ t.label }}</div>
 <pre class="log">{{ t.text }}</pre>
 {% endfor %}
-<div style="font-size:13px;color:#666;margin:8px 0 3px">Ошибки в журнале (текущая загрузка)</div>
-<pre class="log" data-f="logs-journal">{{ logs.journal_text }}</pre>
 </div>
 <div class="info">
 <b>External endpoint:</b> <code>{{ ext }}:{{ port }}</code><br>
@@ -1226,7 +1317,6 @@ async function refreshLogs(){
     if(!card) return;
     const set = (f, val) => { const el = card.querySelector('[data-f="'+f+'"]'); if(el) el.textContent = val; };
     set('logs-failed', v.failed_text);
-    set('logs-journal', v.journal_text);
     const b = card.querySelector('[data-f="logs-badge"]');
     if(b){ b.textContent = v.badge_text; b.className = 'badge ' + v.badge_cls; }
   }catch(e){}
@@ -1423,16 +1513,16 @@ def rename(old):
     return redirect(url_for('index', msg=f'Пир «{old}» переименован в «{new}»', ok=1))
 
 # ================== СТРАНИЦА ПИРА ==================
-def peer_detail(name):
+def peer_detail(name, period="24h"):
     peer = next((p for p in parse_peers() if p.get("name") == name), None)
     if not peer:
         return None
+    if period not in PERIOD_KEYS:
+        period = "24h"
     stats = _peer_stats("awg0")
     pk = peer.get("public_key") or ""
+    sample = stats.get(pk)
     v = peer_view(stats, pk)
-    arr = _history_for(pk)
-    rates = _history_rates(arr)
-    last = rates[-1] if rates else None
     files = []
     for suffix, label, kind in (("", "внешний", "external"), ("-local", "локальный", "local")):
         path = os.path.join(CLIENTS_DIR, f"{name}{suffix}.conf")
@@ -1445,6 +1535,49 @@ def peer_detail(name):
                       "mtime": time.strftime("%d.%m.%Y %H:%M", time.localtime(st.st_mtime))})
     raw = [ln.strip() for ln in peer.get("raw") or []]
     allowed = [a.strip() for a in (peer.get("allowed_ips") or "—").split(",")]
+    now = int(time.time())
+
+    rows, samples, first_seen = [], 0, "—"
+    graph, period_label, avg_rx, avg_tx = None, "24 часа", "—", "—"
+    rate_rx = rate_tx = "—"
+    try:
+        db_size = _human(os.path.getsize(PEER_DB)) if os.path.exists(PEER_DB) else "—"
+    except OSError:
+        db_size = "—"
+    try:
+        conn = _db_connect()
+    except Exception:
+        conn = None
+    if conn:
+        try:
+            prow = conn.execute("SELECT id, first_seen FROM peers WHERE public_key=?", (pk,)).fetchone()
+            if prow:
+                peer_id = prow["id"]
+                with conn:
+                    conn.execute("UPDATE peers SET name=? WHERE id=? AND (name IS NULL OR name<>?)",
+                                 (name, peer_id, name))
+                samples = conn.execute("SELECT COUNT(*) FROM peer_samples WHERE peer_id=?",
+                                       (peer_id,)).fetchone()[0]
+                first_seen = time.strftime("%d.%m.%Y %H:%M", time.localtime(prow["first_seen"]))
+                for key, label, seconds in PERIODS:
+                    start = 0 if seconds is None else now - seconds
+                    t = _peer_totals(conn, peer_id, start)
+                    rows.append(_period_row(key, label, t, key == period))
+                    if key == period:
+                        period_label = label
+                        span = (t["t1"] - t["t0"]) if t["n"] and t["t1"] > t["t0"] else 0
+                        if span:
+                            avg_rx = _human(t["rx"] / span) + "/с"
+                            avg_tx = _human(t["tx"] / span) + "/с"
+                graph = _history_graph(_bucket(_period_rates(conn, peer_id, period)))
+                live = _live_rate(conn, peer_id, sample, now)
+                if live:
+                    rate_rx, rate_tx = _human(live[0]) + "/с", _human(live[1]) + "/с"
+        finally:
+            conn.close()
+    if not rows:
+        empty = {"n": 0, "t0": None, "t1": None, "rx": 0, "tx": 0}
+        rows = [_period_row(key, label, empty, key == period) for key, label, _ in PERIODS]
     return {
         "name": name,
         "ip": allowed[0] if allowed else "—",
@@ -1456,14 +1589,17 @@ def peer_detail(name):
         "dot_cls": v["dot_cls"],
         "rx": v["rx"],
         "tx": v["tx"],
-        "rate_rx": (_human(last[1]) + "/с") if last else "—",
-        "rate_tx": (_human(last[2]) + "/с") if last else "—",
-        "windows": [
-            {"label": "1 час", "win": _window_view(arr, 3600)},
-            {"label": "24 часа", "win": _window_view(arr, 86400)},
-        ],
-        "graph": _history_graph(rates),
-        "samples": len(arr),
+        "rate_rx": rate_rx,
+        "rate_tx": rate_tx,
+        "periods": rows,
+        "period": period,
+        "period_label": period_label,
+        "avg_rx": avg_rx,
+        "avg_tx": avg_tx,
+        "graph": graph,
+        "samples": samples,
+        "first_seen": first_seen,
+        "db_size": db_size,
         "files": files,
         "allowed": ", ".join(allowed),
         "psk": "есть" if any(ln.startswith("PresharedKey") for ln in raw) else "нет",
@@ -1501,10 +1637,19 @@ input[type=text]{padding:4px 8px;border:1px solid #bbb;border-radius:4px;font-si
 table.files{width:100%;border-collapse:collapse;margin-top:6px}
 table.files th,table.files td{border:1px solid #ddd;padding:6px 8px;font-size:13px;text-align:left}
 table.files th{background:#f0f0f0}
+.periods{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 4px}
+.btn-ghost{background:#e9ecef;color:#333}.btn-ghost:hover{background:#d3d8dd}
+.btn-active{background:#1d4ed8}
+tr.active td{background:#eef4ff;font-weight:600}
 </style></head><body>
 <p><a href="/">← ко всем клиентам</a></p>
 <h1><span class="dot {{ dot_cls }}"></span>Пир: {{ name }}
 <span class="{{ hs_cls }}" style="font-size:13px;font-weight:500" data-p="hs">{{ handshake }}</span></h1>
+<div class="periods">
+{% for p in periods %}
+<a class="btn btn-sm {{ 'btn-active' if p.active else 'btn-ghost' }}" href="/peer/{{ name|urlencode }}?period={{ p.key }}">{{ p.label }}</a>
+{% endfor %}
+</div>
 <div class="cards">
 <div class="card">
 <h2 style="margin-top:0">Сейчас</h2>
@@ -1526,7 +1671,9 @@ table.files th{background:#f0f0f0}
 <tr><th>AllowedIPs</th><td><code>{{ allowed }}</code></td></tr>
 <tr><th>PresharedKey</th><td>{{ psk }}</td></tr>
 <tr><th>Keepalive</th><td>{{ keepalive }}</td></tr>
-<tr><th>Выборок истории</th><td>{{ samples }}</td></tr>
+<tr><th>Первая выборка</th><td>{{ first_seen }}</td></tr>
+<tr><th>Выборок в базе</th><td>{{ samples }}</td></tr>
+<tr><th>Размер базы</th><td>{{ db_size }}</td></tr>
 </table>
 </div>
 </div>
@@ -1535,13 +1682,14 @@ table.files th{background:#f0f0f0}
 <div class="card">
 {% if graph %}
 <svg viewBox="0 0 {{ graph.width }} {{ graph.height }}" preserveAspectRatio="none" style="width:100%;height:170px;display:block">
+{% for y in graph.grid %}<line x1="6" y1="{{ y }}" x2="{{ graph.width - 6 }}" y2="{{ y }}" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3 3"/>{% endfor %}
 <polyline fill="none" stroke="#2563eb" stroke-width="1.5" points="{{ graph.rx }}"/>
 <polyline fill="none" stroke="#f59e0b" stroke-width="1.5" points="{{ graph.tx }}"/>
 </svg>
-<div class="legend"><span><i style="background:#2563eb"></i>принято</span><span><i style="background:#f59e0b"></i>отправлено</span><span>пик {{ graph.max }}</span></div>
-<div class="note">{{ graph.from }} — {{ graph.to }}</div>
+<div class="legend"><span><i style="background:#2563eb"></i>принято</span><span><i style="background:#f59e0b"></i>отправлено</span><span>пик {{ graph.max }}</span><span>средний ↓ {{ avg_rx }} / ↑ {{ avg_tx }}</span></div>
+<div class="note">{{ period_label }}: {{ graph.from }} — {{ graph.to }}</div>
 {% else %}
-<div class="note">История только начала копиться: график появится после нескольких выборок (каждые ~2 минуты, хранится сутки).</div>
+<div class="note">За период «{{ period_label }}» данных нет: выборки идут раз в ~2 минуты. Выберите период побольше или подождите.</div>
 {% endif %}
 </div>
 
@@ -1549,8 +1697,8 @@ table.files th{background:#f0f0f0}
 <div style="overflow-x:auto">
 <table class="files">
 <tr><th>Период</th><th>Получено ↓</th><th>Отправлено ↑</th><th>Интервал</th></tr>
-{% for row in windows %}
-<tr><td>{{ row.label }}</td><td>{% if row.win %}{{ row.win.rx }}{% else %}—{% endif %}</td><td>{% if row.win %}{{ row.win.tx }}{% else %}—{% endif %}</td><td>{% if row.win %}{{ row.win.span }}{% else %}мало данных{% endif %}</td></tr>
+{% for row in periods %}
+<tr class="{{ 'active' if row.active else '' }}"><td><a href="/peer/{{ name|urlencode }}?period={{ row.key }}">{{ row.label }}</a></td><td>{{ row.rx }}</td><td>{{ row.tx }}</td><td>{{ row.span }}</td></tr>
 {% endfor %}
 </table>
 </div>
@@ -1610,7 +1758,7 @@ def peer_page(name):
     if not NAME_RE.match(name):
         abort(400)
     _ensure_peer_info_thread()
-    d = peer_detail(name)
+    d = peer_detail(name, request.args.get("period", "24h"))
     if not d:
         abort(404)
     return render_template_string(PEER_TEMPLATE, clients_dir=CLIENTS_DIR, csrf=CSRF_TOKEN, **d)

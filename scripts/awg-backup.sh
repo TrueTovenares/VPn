@@ -14,8 +14,28 @@ TS="$(date '+%Y%m%d-%H%M%S')"
 PANEL_DIR="${PANEL_DIR:-/home/pavelilyushin/awg-migration/web}"
 
 mkdir -p "$DEST"
+
+# Консистентный снимок базы статистики (SQLite online backup): копировать
+# файл базы вместе с WAL обычным способом нельзя — можно получить битую базу.
+DB=/var/lib/awg-web/peers.db
+SNAP="$DEST/.peers-db-snapshot"
+rm -f "$SNAP"
+if [ -f "$DB" ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$DB" "$SNAP" <<'PY' || rm -f "$SNAP"
+import sqlite3, sys
+src = sqlite3.connect(sys.argv[1])
+dst = sqlite3.connect(sys.argv[2])
+with dst:
+    src.backup(dst)
+dst.close()
+src.close()
+PY
+fi
+EXTRA=()
+[ -f "$SNAP" ] && EXTRA=("${SNAP#/}")
+
 tmp="$(mktemp "$DEST/.awg-router-$TS.XXXXXX")" || exit 1
-trap 'rm -f "$tmp"' EXIT
+trap 'rm -f "$tmp" "$SNAP"' EXIT
 
 tar czf "$tmp" \
     --ignore-failed-read \
@@ -45,7 +65,8 @@ tar czf "$tmp" \
     usr/local/bin/awg-healthcheck.sh \
     usr/local/bin/awg-backup.sh \
     usr/local/bin/awg-http-redirect.py \
-    "${PANEL_DIR#/}"
+    "${PANEL_DIR#/}" \
+    "${EXTRA[@]}"
 
 mv -f "$tmp" "$DEST/awg-router-$TS.tgz"
 chmod 0600 "$DEST/awg-router-$TS.tgz"
