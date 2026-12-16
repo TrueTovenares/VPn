@@ -587,11 +587,15 @@ def refresh_peer_info(force=False):
     for ip in seen:
         try: lookup_peer_info(ip, force=force)
         except Exception: pass
+    return stats
 
 def _peer_info_loop():
     time.sleep(2)
     while True:
-        try: refresh_peer_info()
+        try:
+            stats = refresh_peer_info()
+            _sample_history(stats)
+            _save_history()
         except Exception: pass
         time.sleep(45)
 
@@ -601,6 +605,233 @@ def _ensure_peer_info_thread():
         if _peer_info_thread and _peer_info_thread.is_alive(): return
         _peer_info_thread = threading.Thread(target=_peer_info_loop, daemon=True)
         _peer_info_thread.start()
+
+# ================== ИСТОРИЯ ТРАФИКА ПИРОВ ==================
+# Раз в ~2 минуты снимаем накопительные счётчики rx/tx из `awg show dump` и
+# храним сутки. Из разницы соседних выборок получаются скорость и график на
+# странице пира. Счётчики сбрасываются при рестарте интерфейса — такие точки
+# распознаются по уменьшению значения и начинают ряд заново.
+PEER_HISTORY_FILE = "/var/lib/awg-web/peer-history.json"
+HISTORY_STEP = 120          # минимальный интервал между выборками, сек
+HISTORY_MAX = 720          # 24 часа при шаге 2 минуты
+HISTORY_SAVE_EVERY = 300    # не чаще раза в 5 минут пишем на SD-карту
+_history = {}
+_history_lock = threading.Lock()
+_history_loaded = False
+_history_last_save = 0.0
+
+def _load_history():
+    global _history_loaded
+    with _history_lock:
+        if _history_loaded:
+            return
+        _history_loaded = True
+    try:
+        with open(PEER_HISTORY_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    cutoff = time.time() - HISTORY_MAX * HISTORY_STEP
+    clean = {}
+    for pk, arr in data.items():
+        if not isinstance(arr, list):
+            continue
+        pts = []
+        for x in arr[-HISTORY_MAX:]:
+            try:
+                t, rx, tx = int(x[0]), int(x[1]), int(x[2])
+            except Exception:
+                continue
+            if t >= cutoff:
+                pts.append([t, rx, tx])
+        if pts:
+            clean[pk] = sorted(pts)
+    with _history_lock:
+        _history.update(clean)
+
+def _save_history(force=False):
+    global _history_last_save
+    now = time.time()
+    with _history_lock:
+        if not force and now - _history_last_save < HISTORY_SAVE_EVERY:
+            return
+        _history_last_save = now
+        data = json.dumps(_history, separators=(",", ":"))
+    try:
+        _atomic_write(PEER_HISTORY_FILE, data, mode=0o600)
+    except Exception:
+        pass
+
+def _sample_history(stats):
+    _load_history()
+    now = int(time.time())
+    with _history_lock:
+        for pk, s in stats.items():
+            arr = _history.setdefault(pk, [])
+            if arr and now - arr[-1][0] < HISTORY_STEP:
+                continue
+            if arr and (s["rx"] < arr[-1][1] or s["tx"] < arr[-1][2]):
+                arr.clear()      # интерфейс перезапущен, счётчики обнулились
+            arr.append([now, s["rx"], s["tx"]])
+            if len(arr) > HISTORY_MAX:
+                del arr[:-HISTORY_MAX]
+
+def _history_for(pk):
+    _load_history()
+    with _history_lock:
+        return [tuple(x) for x in _history.get(pk, [])]
+
+def _drop_history(pk):
+    _load_history()
+    with _history_lock:
+        _history.pop(pk, None)
+    _save_history(force=True)
+
+def _history_rates(arr):
+    out = []
+    for (t0, r0, x0), (t1, r1, x1) in zip(arr, arr[1:]):
+        dt = t1 - t0
+        if dt <= 0:
+            continue
+        dr, dx = r1 - r0, x1 - x0
+        if dr < 0 or dx < 0:
+            continue
+        out.append((t1, dr / dt, dx / dt))
+    return out
+
+def _history_window(arr, window):
+    if len(arr) < 2:
+        return None
+    last = arr[-1][0]
+    pts = [p for p in arr if last - p[0] <= window]
+    if len(pts) < 2:
+        return None
+    rx = tx = 0
+    for (t0, r0, x0), (t1, r1, x1) in zip(pts, pts[1:]):
+        if r1 >= r0: rx += r1 - r0
+        if x1 >= x0: tx += x1 - x0
+    return {"rx": rx, "tx": tx, "span": pts[-1][0] - pts[0][0]}
+
+def _window_view(arr, window):
+    w = _history_window(arr, window)
+    if not w:
+        return None
+    return {"rx": _human(w["rx"]), "tx": _human(w["tx"]), "span": _ru_dur(w["span"])}
+
+def _history_graph(rates, width=600, height=140, pad=6):
+    if len(rates) < 2:
+        return None
+    maxv = max(max(p[1], p[2]) for p in rates)
+    if maxv <= 0:
+        return None
+    n = len(rates)
+    def _poly(idx):
+        pts = []
+        for i, p in enumerate(rates):
+            x = pad + (width - 2 * pad) * i / (n - 1)
+            y = height - pad - (height - 2 * pad) * (p[idx] / maxv)
+            pts.append(f"{x:.1f},{y:.1f}")
+        return " ".join(pts)
+    return {"rx": _poly(1), "tx": _poly(2), "max": _human(maxv) + "/с",
+            "width": width, "height": height,
+            "from": time.strftime("%d.%m %H:%M", time.localtime(rates[0][0])),
+            "to": time.strftime("%d.%m %H:%M", time.localtime(rates[-1][0]))}
+
+# ================== ЖУРНАЛ И ПРОБЛЕМЫ ==================
+LOG_TAIL_FILES = (
+    ("awg-health", "/var/log/awg-health.log"),
+    ("ru-routes", "/var/log/ru-routes-update.log"),
+)
+LOG_LINE_MAX = 220
+_logs_cache = {"ts": 0.0, "data": None}
+_logs_lock = threading.Lock()
+
+def _tail_lines(path, n=4):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 16384))
+            data = f.read().decode("utf-8", errors="replace")
+        lines = [ln.rstrip() for ln in data.splitlines() if ln.strip()]
+        return lines[-n:]
+    except Exception:
+        return []
+
+def _failed_units():
+    r = _run(["systemctl", "--failed", "--plain", "--no-legend", "--no-pager"])
+    if not r or r.returncode != 0:
+        return []
+    units = []
+    for line in (r.stdout or b"").decode(errors="ignore").splitlines():
+        parts = line.split()
+        if parts and re.match(r"^[\w@:.-]+\.(service|timer|socket|mount|path|slice)$", parts[0]):
+            units.append(parts[0])
+    return units
+
+def _journal_errors(n=10):
+    """Последние ошибки журнала текущей загрузки, сгруппированные по тексту."""
+    r = _run(["journalctl", "-b", "-p", "err", "--no-pager", "-o", "short-iso",
+              "-n", str(n * 4)], timeout=8)
+    if not r or r.returncode != 0:
+        return []
+    grouped, order = {}, []
+    for line in (r.stdout or b"").decode(errors="ignore").splitlines():
+        line = line.strip()
+        if not line or line.startswith("-- "):
+            continue
+        m = re.match(r"^\S+\s+\S+\s+([^:]+):\s?(.*)$", line)
+        unit, msg = (m.group(1), m.group(2)) if m else ("", line)
+        unit = re.sub(r"\[\d+\]$", "", unit).strip()
+        key = (unit, msg.strip()[:LOG_LINE_MAX])
+        if key in grouped:
+            grouped[key] += 1
+        else:
+            grouped[key] = 1
+            order.append(key)
+    out = []
+    for unit, msg in order[:n]:
+        cnt = grouped[(unit, msg)]
+        out.append((f"{unit}: {msg}" if unit else msg) + (f" (×{cnt})" if cnt > 1 else ""))
+    return out
+
+def _logs_view_uncached():
+    failed = _failed_units()
+    journal = _journal_errors()
+    tails = []
+    tail_err = False
+    for label, path in LOG_TAIL_FILES:
+        lines = _tail_lines(path)
+        if any(re.search(r"error|fail|ошиб", ln, re.I) for ln in lines):
+            tail_err = True
+        tails.append({"label": label, "text": "\n".join(lines) if lines else "—"})
+    if failed:
+        badge_cls, badge_text = "err", "есть сбои"
+    elif journal or tail_err:
+        badge_cls, badge_text = "warn", "есть ошибки"
+    else:
+        badge_cls, badge_text = "ok", "чисто"
+    return {
+        "failed": failed,
+        "failed_text": ", ".join(failed) if failed else "нет",
+        "journal": journal,
+        "journal_text": "\n".join(journal) if journal else "ошибок нет",
+        "tails": tails,
+        "badge_cls": badge_cls,
+        "badge_text": badge_text,
+    }
+
+def logs_view(max_age=15):
+    with _logs_lock:
+        cached = _logs_cache["data"]
+        if cached is not None and time.time() - _logs_cache["ts"] < max_age:
+            return cached
+    data = _logs_view_uncached()
+    with _logs_lock:
+        _logs_cache.update({"ts": time.time(), "data": data})
+    return data
 
 HS_OK_AGE = 180        # handshake не старше 3 минут — интерфейс/пир на связи
 HS_ERR_AGE = 86400     # handshake старше суток — явно нет связи
@@ -813,6 +1044,9 @@ td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:
 .msgbar{padding:10px 14px;border-radius:8px;margin:10px 0;font-size:14px}
 .msgbar.ok{background:#dcfce7;color:#166534;border:1px solid #86efac}
 .msgbar.err{background:#fee2e2;color:#991b1b;border:1px solid #fca5a5}
+.log{background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;padding:8px 10px;font-size:11.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word;margin:0;max-height:220px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.peer-link{color:#2563eb;text-decoration:none;font-weight:600}
+.peer-link:hover{text-decoration:underline}
 </style></head><body>
 <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
 <h1 style="flex:1;margin:0 0 5px">AWG Router — Управление клиентами</h1>
@@ -857,6 +1091,18 @@ td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:
 </form>
 </div>
 </div>
+<h2 style="font-size:1.15rem;margin:20px 0 6px">Журнал и проблемы</h2>
+<div class="card" id="logs-card">
+<div class="card-top"><b class="card-name">Сервер</b><span class="badge {{ logs.badge_cls }}" data-f="logs-badge">{{ logs.badge_text }}</span></div>
+<table class="kv">
+<tr><th>Сбойные юниты</th><td data-f="logs-failed">{{ logs.failed_text }}</td></tr>
+{% for t in logs.tails %}
+<tr><th>{{ t.label }}</th><td><pre class="log">{{ t.text }}</pre></td></tr>
+{% endfor %}
+</table>
+<div style="font-size:13px;color:#666;margin:8px 0 4px">Ошибки в журнале (текущая загрузка)</div>
+<pre class="log" data-f="logs-journal">{{ logs.journal_text }}</pre>
+</div>
 <div class="info">
 <b>External endpoint:</b> <code>{{ ext }}:{{ port }}</code><br>
 <b>Internal endpoint:</b> <code>{{ loc }}:{{ port }}</code><br>
@@ -869,7 +1115,7 @@ td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:
 {% for p in peers %}
 <tr data-pk="{{ p.public_key }}">
 <td>{{ loop.index }}</td>
-<td style="white-space:nowrap"><span data-p="name">{{ p.display }}</span>{% if p.name %} <button type="button" class="btn btn-sm btn-ghost" title="Переименовать" onclick="showRename(this)">✎</button>
+<td style="white-space:nowrap">{% if p.name %}<a class="peer-link" data-p="name" href="/peer/{{ p.name|urlencode }}" title="Подробная статистика по пиру">{{ p.display }}</a>{% else %}<span data-p="name">{{ p.display }}</span>{% endif %}{% if p.name %} <button type="button" class="btn btn-sm btn-ghost" title="Переименовать" onclick="showRename(this)">✎</button>
 <form method="post" action="/rename/{{ p.name|urlencode }}" class="rename-form">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input name="name" value="{{ p.name }}" maxlength="32" required title="Буквы, цифры, _ и -, до 32 символов">
@@ -959,9 +1205,24 @@ async function refreshRu(){
     }
   }catch(e){}
 }
+async function refreshLogs(){
+  try{
+    const r = await fetch('/api/logs', {cache:'no-store'});
+    if(!r.ok) return;
+    const v = await r.json();
+    const card = document.getElementById('logs-card');
+    if(!card) return;
+    const set = (f, val) => { const el = card.querySelector('[data-f="'+f+'"]'); if(el) el.textContent = val; };
+    set('logs-failed', v.failed_text);
+    set('logs-journal', v.journal_text);
+    const b = card.querySelector('[data-f="logs-badge"]');
+    if(b){ b.textContent = v.badge_text; b.className = 'badge ' + v.badge_cls; }
+  }catch(e){}
+}
 setInterval(refreshStatus, 10000);
 setInterval(refreshPeers, 10000);
 setInterval(refreshRu, 10000);
+setInterval(refreshLogs, 30000);
 </script>
 </body></html>"""
 
@@ -982,6 +1243,7 @@ def index():
     return render_template_string(TEMPLATE, peers=peers, ext=detect_external(), loc=detect_internal(),
                                   port=get_listen_port(), csrf=CSRF_TOKEN,
                                   ifaces=[iface_status(n) for n in IFACE_SERVICES], ru=ru,
+                                  logs=logs_view(),
                                   msg=request.args.get('msg'), ok=request.args.get('ok') == '1')
 
 @app.route('/api/status')
@@ -992,6 +1254,10 @@ def api_status():
 @app.route('/api/ru')
 def api_ru():
     return Response(json.dumps(ru_state_view(), ensure_ascii=False), mimetype='application/json')
+
+@app.route('/api/logs')
+def api_logs():
+    return Response(json.dumps(logs_view(max_age=5), ensure_ascii=False), mimetype='application/json')
 
 @app.post('/update-ru')
 def update_ru():
@@ -1098,6 +1364,7 @@ def delete(name):
                     with _peer_info_lock:
                         _peer_info.pop(ip, None)
                     _save_peer_info()
+                _drop_history(target['public_key'])
             else:
                 return redirect(url_for('index', msg=f'Пир «{name}» не найден в конфиге', ok=0))
             peers = [p for p in peers if p.get('name') != name]
@@ -1142,6 +1409,199 @@ def rename(old):
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
     return redirect(url_for('index', msg=f'Пир «{old}» переименован в «{new}»', ok=1))
+
+# ================== СТРАНИЦА ПИРА ==================
+def peer_detail(name):
+    peer = next((p for p in parse_peers() if p.get("name") == name), None)
+    if not peer:
+        return None
+    stats = _peer_stats("awg0")
+    pk = peer.get("public_key") or ""
+    v = peer_view(stats, pk)
+    arr = _history_for(pk)
+    rates = _history_rates(arr)
+    last = rates[-1] if rates else None
+    files = []
+    for suffix, label, kind in (("", "внешний", "external"), ("-local", "локальный", "local")):
+        path = os.path.join(CLIENTS_DIR, f"{name}{suffix}.conf")
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        files.append({"label": label, "kind": kind, "name": os.path.basename(path),
+                      "size": st.st_size,
+                      "mtime": time.strftime("%d.%m.%Y %H:%M", time.localtime(st.st_mtime))})
+    raw = [ln.strip() for ln in peer.get("raw") or []]
+    allowed = [a.strip() for a in (peer.get("allowed_ips") or "—").split(",")]
+    return {
+        "name": name,
+        "ip": allowed[0] if allowed else "—",
+        "public_key": pk,
+        "endpoint": v["endpoint"],
+        "mac": v["mac"],
+        "handshake": v["handshake"],
+        "hs_cls": v["hs_cls"],
+        "dot_cls": v["dot_cls"],
+        "rx": v["rx"],
+        "tx": v["tx"],
+        "rate_rx": (_human(last[1]) + "/с") if last else "—",
+        "rate_tx": (_human(last[2]) + "/с") if last else "—",
+        "windows": [
+            {"label": "1 час", "win": _window_view(arr, 3600)},
+            {"label": "24 часа", "win": _window_view(arr, 86400)},
+        ],
+        "graph": _history_graph(rates),
+        "samples": len(arr),
+        "files": files,
+        "allowed": ", ".join(allowed),
+        "psk": "есть" if any(ln.startswith("PresharedKey") for ln in raw) else "нет",
+        "keepalive": next((ln.split("=", 1)[1].strip() for ln in raw
+                           if ln.startswith("PersistentKeepalive")), "—"),
+    }
+
+PEER_TEMPLATE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Пир {{ name }} — AWG Router</title>
+<style>
+body{font-family:-apple-system,system-ui,sans-serif;max-width:920px;margin:20px auto;padding:0 15px;color:#222}
+h1{font-size:1.4rem;border-bottom:2px solid #333;padding-bottom:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+h2{font-size:1.05rem;margin:22px 0 8px}
+table.kv{width:100%;border-collapse:collapse}
+table.kv th,table.kv td{border-bottom:1px solid #eee;padding:6px 4px;font-size:14px;text-align:left;vertical-align:top}
+table.kv th{color:#666;font-weight:500;width:170px}
+code{background:rgba(0,0,0,.05);padding:1px 5px;border-radius:3px;font-size:12.5px;word-break:break-all}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#bbb;margin-right:6px}
+.dot.on{background:#22c55e}.dot.warn{background:#f59e0b}.dot.err{background:#dc2626}
+.hs-ok{color:#15803d;font-weight:600}.hs-warn{color:#b45309;font-weight:600}.hs-err{color:#dc2626;font-weight:600}.hs-none{color:#999}
+.card{border:1px solid #ccc;border-radius:8px;padding:12px 14px;background:#fafafa;margin:10px 0}
+.cards{display:flex;gap:14px;flex-wrap:wrap}
+.cards .card{flex:1 1 300px}
+.btn{display:inline-block;padding:7px 12px;background:#007bff;color:#fff;text-decoration:none;border-radius:4px;border:none;cursor:pointer;font-size:13px}
+.btn:hover{background:#0056b3}
+.btn-danger{background:#dc3545}.btn-danger:hover{background:#a71d2a}
+.btn-sm{padding:4px 9px;font-size:12px}
+a{color:#2563eb}
+form.inline{display:inline-flex;gap:6px;align-items:center;margin:0}
+input[type=text]{padding:4px 8px;border:1px solid #bbb;border-radius:4px;font-size:13px;width:150px}
+.legend{display:flex;gap:16px;font-size:12px;color:#555;margin-top:6px;flex-wrap:wrap}
+.legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:4px}
+.note{color:#666;font-size:12.5px}
+table.files{width:100%;border-collapse:collapse;margin-top:6px}
+table.files th,table.files td{border:1px solid #ddd;padding:6px 8px;font-size:13px;text-align:left}
+table.files th{background:#f0f0f0}
+</style></head><body>
+<p><a href="/">← ко всем клиентам</a></p>
+<h1><span class="dot {{ dot_cls }}"></span>Пир: {{ name }}
+<span class="{{ hs_cls }}" style="font-size:13px;font-weight:500" data-p="hs">{{ handshake }}</span></h1>
+<div class="cards">
+<div class="card">
+<h2 style="margin-top:0">Сейчас</h2>
+<table class="kv">
+<tr><th>IP в туннеле</th><td><code>{{ ip }}</code></td></tr>
+<tr><th>Endpoint</th><td><code data-p="endpoint">{{ endpoint }}</code></td></tr>
+<tr><th>MAC</th><td><code data-p="mac">{{ mac }}</code></td></tr>
+<tr><th>Handshake</th><td><span class="{{ hs_cls }}" data-p="hs2">{{ handshake }}</span></td></tr>
+<tr><th>Получено ↓</th><td data-p="rx">{{ rx }}</td></tr>
+<tr><th>Отправлено ↑</th><td data-p="tx">{{ tx }}</td></tr>
+<tr><th>Скорость ↓</th><td>{{ rate_rx }}</td></tr>
+<tr><th>Скорость ↑</th><td>{{ rate_tx }}</td></tr>
+</table>
+</div>
+<div class="card">
+<h2 style="margin-top:0">Параметры пира</h2>
+<table class="kv">
+<tr><th>Публичный ключ</th><td><code>{{ public_key }}</code></td></tr>
+<tr><th>AllowedIPs</th><td><code>{{ allowed }}</code></td></tr>
+<tr><th>PresharedKey</th><td>{{ psk }}</td></tr>
+<tr><th>Keepalive</th><td>{{ keepalive }}</td></tr>
+<tr><th>Выборок истории</th><td>{{ samples }}</td></tr>
+</table>
+</div>
+</div>
+
+<h2>История скорости</h2>
+<div class="card">
+{% if graph %}
+<svg viewBox="0 0 {{ graph.width }} {{ graph.height }}" preserveAspectRatio="none" style="width:100%;height:170px;display:block">
+<polyline fill="none" stroke="#2563eb" stroke-width="1.5" points="{{ graph.rx }}"/>
+<polyline fill="none" stroke="#f59e0b" stroke-width="1.5" points="{{ graph.tx }}"/>
+</svg>
+<div class="legend"><span><i style="background:#2563eb"></i>принято</span><span><i style="background:#f59e0b"></i>отправлено</span><span>пик {{ graph.max }}</span></div>
+<div class="note">{{ graph.from }} — {{ graph.to }}</div>
+{% else %}
+<div class="note">История только начала копиться: график появится после нескольких выборок (каждые ~2 минуты, хранится сутки).</div>
+{% endif %}
+</div>
+
+<h2>За период</h2>
+<div style="overflow-x:auto">
+<table class="files">
+<tr><th>Период</th><th>Получено ↓</th><th>Отправлено ↑</th><th>Интервал</th></tr>
+{% for row in windows %}
+<tr><td>{{ row.label }}</td><td>{% if row.win %}{{ row.win.rx }}{% else %}—{% endif %}</td><td>{% if row.win %}{{ row.win.tx }}{% else %}—{% endif %}</td><td>{% if row.win %}{{ row.win.span }}{% else %}мало данных{% endif %}</td></tr>
+{% endfor %}
+</table>
+</div>
+
+<h2>Конфиги клиента</h2>
+{% if files %}
+<table class="files">
+<tr><th>Файл</th><th>Размер</th><th>Изменён</th><th>QR</th><th>Скачать</th></tr>
+{% for f in files %}
+<tr><td>{{ f.label }}: <code>{{ f.name }}</code></td><td>{{ f.size }} Б</td><td>{{ f.mtime }}</td>
+<td><a class="btn btn-sm" href="/qr/{{ name|urlencode }}/{{ f.kind }}">QR</a></td>
+<td><a class="btn btn-sm" href="/config/{{ name|urlencode }}/{{ f.kind }}">.conf</a></td></tr>
+{% endfor %}
+</table>
+<p style="margin-top:10px"><a class="btn" href="/qr/{{ name|urlencode }}">Открыть QR-страницу</a>
+<a class="btn" href="/config/{{ name|urlencode }}">Скачать оба (.zip)</a></p>
+{% else %}
+<div class="note">Файлы конфигов не найдены в {{ clients_dir }}.</div>
+{% endif %}
+
+<h2>Действия</h2>
+<div class="card">
+<form method="post" action="/rename/{{ name|urlencode }}" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="text" name="name" value="{{ name }}" maxlength="32" required title="Буквы, цифры, _ и -, до 32 символов">
+<button type="submit" class="btn btn-sm">Переименовать</button>
+</form>
+<form method="post" action="/delete/{{ name|urlencode }}" class="inline" style="margin-left:10px"
+      onsubmit="return confirm('Удалить пира {{ name }}?')">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="btn btn-sm btn-danger">Удалить пира</button>
+</form>
+</div>
+<script>
+const PK = {{ public_key|tojson }};
+async function refreshPeer(){
+  try{
+    const r = await fetch('/api/peers', {cache:'no-store'});
+    if(!r.ok) return;
+    const d = await r.json();
+    const v = d[PK];
+    if(!v) return;
+    const set = (f, val) => { document.querySelectorAll('[data-p="'+f+'"]').forEach(el => el.textContent = val); };
+    set('endpoint', v.endpoint); set('mac', v.mac); set('rx', v.rx); set('tx', v.tx);
+    set('hs', v.handshake); set('hs2', v.handshake);
+    document.querySelectorAll('[data-p="hs"],[data-p="hs2"]').forEach(el => el.className = v.hs_cls || '');
+    const dot = document.querySelector('h1 .dot');
+    if(dot) dot.className = 'dot' + (v.dot_cls ? ' ' + v.dot_cls : '');
+  }catch(e){}
+}
+setInterval(refreshPeer, 10000);
+</script>
+</body></html>"""
+
+@app.route('/peer/<name>')
+def peer_page(name):
+    if not NAME_RE.match(name):
+        abort(400)
+    _ensure_peer_info_thread()
+    d = peer_detail(name)
+    if not d:
+        abort(404)
+    return render_template_string(PEER_TEMPLATE, clients_dir=CLIENTS_DIR, csrf=CSRF_TOKEN, **d)
 
 @app.route('/qr/<name>/<kind>')
 def qr(name, kind):
