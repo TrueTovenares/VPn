@@ -6,9 +6,20 @@
 set -euo pipefail
 
 SRC="${1:-panel}"
-PANEL_USER="${PANEL_USER:-pavelilyushin}"
-PANEL_DIR="${PANEL_DIR:-/home/pavelilyushin/awg-migration/web}"
+PANEL_USER="${PANEL_USER:-root}"
 PANEL_PORT="${PANEL_PORT:-51821}"
+
+# Каталог и логин панели по умолчанию берём из установленного systemd-юнита:
+# так скрипт работает и для нестандартного пути/логина без правок в репозитории.
+UNIT_FILE=/etc/systemd/system/awg-web.service
+if [ -z "${PANEL_DIR:-}" ] && [ -r "$UNIT_FILE" ]; then
+    PANEL_DIR="$(sed -n 's/^WorkingDirectory=//p' "$UNIT_FILE" | head -n 1 || true)"
+fi
+PANEL_DIR="${PANEL_DIR:-/opt/awg-web}"
+if [ -z "${WEB_USER:-}" ] && [ -r "$UNIT_FILE" ]; then
+    WEB_USER="$(sed -n 's/^Environment=WEB_USER=//p' "$UNIT_FILE" | head -n 1 | tr -d '"' || true)"
+fi
+WEB_USER="${WEB_USER:-admin}"
 DEST="$PANEL_DIR/app.py"
 TS="$(date +%Y%m%d-%H%M%S)"
 
@@ -69,7 +80,7 @@ CODE_NOAUTH="$(curl -sk -o /dev/null -w '%{http_code}' "$BASE/" || true)"
 PASS="$(cat "$PANEL_DIR/web.pass" 2>/dev/null || true)"
 CODE_AUTH=""
 if [ -n "$PASS" ]; then
-    CODE_AUTH="$(curl -sk -u "$PANEL_USER:$PASS" -o /dev/null -w '%{http_code}' "$BASE/" || true)"
+    CODE_AUTH="$(curl -sk -u "$WEB_USER:$PASS" -o /dev/null -w '%{http_code}' "$BASE/" || true)"
 fi
 
 if systemctl is-active --quiet awg-web.service \

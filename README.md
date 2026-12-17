@@ -106,7 +106,7 @@ upstream-конфиг.
 
 | Компонент | Путь в этой инсталляции | Назначение |
 |---|---|---|
-| Веб-панель | `/home/pavelilyushin/awg-migration/web/` (`app.py` + пакет `awgweb/`) | Flask-приложение: клиенты, QR, конфиги, статус, upstream |
+| Веб-панель | `/opt/awg-web/` (`app.py` + пакет `awgweb/`) | Flask-приложение: клиенты, QR, конфиги, статус, upstream |
 | Юнит панели | `/etc/systemd/system/awg-web.service` | gunicorn, HTTPS `:51821`, Basic Auth |
 | Серверный интерфейс | `/etc/amnezia/amneziawg/awg0.conf` | `10.8.0.1/24`, UDP `51820` |
 | Upstream-интерфейс | `/etc/amnezia/amneziawg/awg1.conf` | `10.71.107.82/32`, `Table = off` |
@@ -114,6 +114,7 @@ upstream-конфиг.
 | Правила маршрутизации | `/etc/systemd/system/awg-rules.service` | policy-rule, `default dev awg1` + blackhole-страховка; `PartOf=awg-quick@*` |
 | Обновление RU-маршрутов | `/usr/local/bin/update-ru-routes.sh` | diff в таблице 100; кэш в `/var/lib/ru-routes/` |
 | RU: восстановление и обновление | `ru-routes.service` + `ru-routes-refresh.timer` | `--restore` из кэша при старте, скачивание каждые 6 ч |
+| HTTP → HTTPS | `awg-http-redirect.service` (`/usr/local/bin/awg-http-redirect.py`) | редирект `:80` на `https://<роутер>:51821` |
 | Healthcheck | `awg-healthcheck.timer` (1 мин) | туннель, маршруты, RU, панель; авто-рестарт и алерты |
 | Бэкапы | `awg-backup.timer` (03:30) | `/var/backups/awg-router/*.tgz`, 14 последних |
 | NAT/MSS и firewall | `/etc/iptables/rules.v4` | `iptables-persistent`; шаблон — `config/iptables.rules.v4` |
@@ -191,10 +192,11 @@ upstream-конфиг.
 
 ## Быстрый старт
 
-1. Прочитайте [docs/INSTALL.md](docs/INSTALL.md) и выполните шаги 0–10 на
+1. Прочитайте [docs/INSTALL.md](docs/INSTALL.md) и выполните шаги 0–11 на
    чистой системе.
-2. Скопируйте каталог `panel/` (вместе с пакетом `awgweb/`) и юнит, задайте
-   пароль и TLS-сертификат.
+2. Скопируйте каталог `panel/` (вместе с пакетом `awgweb/`) и юнит (по
+   умолчанию `/opt/awg-web`, `WEB_USER=admin`), задайте пароль и
+   TLS-сертификат.
 3. Проверьте здоровье: `sudo bash scripts/verify.sh`.
 4. Откройте панель, создайте первого клиента и скачайте QR или ZIP.
 
@@ -258,18 +260,20 @@ ruff check panel tests
 
 На роутере скрипт делает бэкап `app.py` и `awgweb/`, проверяет синтаксис,
 устанавливает файлы, перезапускает `awg-web.service` и проверяет `401`/`200`;
-при неудаче откатывает бэкап.
+при неудаче откатывает бэкап. Каталог и логин берутся из `PANEL_DIR` и
+`WEB_USER` или из установленного юнита (по умолчанию `/opt/awg-web`, `admin`).
 
 ```bash
 # на роутере из каталога репозитория
 sudo bash scripts/deploy-panel.sh panel
 ```
 
-С Mac удобно скопировать каталог целиком и запустить деплой на роутере:
+С Mac удобно скопировать каталог целиком и запустить деплой на роутере
+(`user` замените на своего SSH-пользователя):
 
 ```bash
-scp -r panel scripts/deploy-panel.sh pavelilyushin@192.168.89.245:/tmp/
-ssh pavelilyushin@192.168.89.245 \
+scp -r panel scripts/deploy-panel.sh user@192.168.89.245:/tmp/
+ssh user@192.168.89.245 \
   'echo <пароль_sudo> | sudo -S -p "" bash /tmp/deploy-panel.sh /tmp/panel'
 ```
 

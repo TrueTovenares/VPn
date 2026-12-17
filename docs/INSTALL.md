@@ -34,7 +34,8 @@
   - [8.7. Локальные проверки](#87-локальные-проверки)
 - [9. Проверка после установки](#9-проверка-после-установки)
 - [10. Первый клиент](#10-первый-клиент)
-- [11. Откат и удаление](#11-откат-и-удаление)
+- [11. Мониторинг, бэкапы и системная гигиена](#11-мониторинг-бэкапы-и-системная-гигиена)
+- [12. Откат и удаление](#12-откат-и-удаление)
 - [См. также](#см-также)
 
 ---
@@ -57,8 +58,9 @@ export AWG_SERVER_IP=10.8.0.1/24
 
 # Панель
 export PANEL_PORT=51821
-export PANEL_USER=pavelilyushin
-export PANEL_DIR=/home/pavelilyushin/awg-migration/web
+export WEB_USER=admin          # логин Basic Auth
+export PANEL_USER=root         # владелец файлов панели (сервис работает от root)
+export PANEL_DIR=/opt/awg-web  # каталог панели
 
 # RU-маршруты
 export RU_TABLE=100
@@ -67,6 +69,10 @@ export RU_TABLE_NAME=awg_foreign
 
 Проверьте, что `ip -4 addr show "$LAN_IF"` содержит `$ROUTER_IP`, а
 `ip route show default` указывает на `$LAN_GW`.
+
+`PANEL_DIR` и `WEB_USER` можно изменить под свою установку; скрипты
+`deploy-panel.sh`, `verify.sh` и `awg-backup.sh` берут их из переменных
+окружения или из установленного `/etc/systemd/system/awg-web.service`.
 
 ---
 
@@ -93,7 +99,7 @@ timedatectl
 sudo apt install -y \
   python3 python3-flask python3-werkzeug gunicorn \
   qrencode \
-  iptables iptables-persistent netfilter-persistent \
+  iptables iptables-persistent netfilter-persistent openresolv \
   dkms build-essential linux-headers-rpi-v8
 ```
 
@@ -157,7 +163,7 @@ lsmod | grep amneziawg
 awg --version
 ```
 
-Ожидается `amneziawg-tools v3.1.20260812` (или новее) и строка `amneziawg`
+Ожидается `amneziawg-tools` `1.0.20210914` (или новее) и строка `amneziawg`
 в `lsmod`.
 
 Если DKMS не собрался:
@@ -214,13 +220,16 @@ sudo sysctl --system
 Проверка:
 
 ```bash
-sysctl net.ipv4.ip_forward net.ipv4.conf.all.rp_filter
+sysctl net.ipv4.ip_forward net.ipv4.conf.all.rp_filter \
+  net.ipv4.tcp_mtu_probing
 # net.ipv4.ip_forward = 1
 # net.ipv4.conf.all.rp_filter = 2
+# net.ipv4.tcp_mtu_probing = 1
 ```
 
-Файл включает `ip_forward`, loose `rp_filter=2`, BBR, буферы и базовое
-hardening. IPv6 отключён — это осознанно, туннели IPv4-only.
+Файл включает `ip_forward`, loose `rp_filter=2`, `tcp_mtu_probing=1`,
+BBR, буферы и базовое hardening. IPv6 отключён — это осознанно, туннели
+IPv4-only.
 
 ---
 
@@ -229,8 +238,8 @@ hardening. IPv6 отключён — это осознанно, туннели I
 ### 5.1. Каталоги и права
 
 ```bash
-sudo install -d -m 0750 -o root -g "$PANEL_USER" /etc/amnezia/amneziawg
-sudo install -d -m 0700 -o "$PANEL_USER" -g "$PANEL_USER" /etc/amnezia/amneziawg/clients
+sudo install -d -m 0750 -o root -g root /etc/amnezia/amneziawg
+sudo install -d -m 0700 -o root -g root /etc/amnezia/amneziawg/clients
 ```
 
 ### 5.2. Серверный интерфейс `awg0`
@@ -277,7 +286,6 @@ sudo tee /etc/amnezia/amneziawg/awg1.conf >/dev/null <<'EOF'
 Table = off
 Address = <ADDRESS_ОТ_ПРОВАЙДЕРА>/32
 PrivateKey = <PRIVATE_KEY_ОТ_ПРОВАЙДЕРА>
-DNS = 1.1.1.1
 Jc = 3
 Jmin = 50
 Jmax = 100
@@ -304,6 +312,10 @@ sudo chown root:root /etc/amnezia/amneziawg/awg1.conf
 
 Параметры `Jc/Jmin/Jmax/S1–S4/H1–H4/i1` выдаёт провайдер вместе с ключами.
 Если провайдер их не использует, оставьте только стандартные поля.
+
+> Не добавляйте в `awg1.conf` строку `DNS = ...`: `awg-quick` перезапишет
+> `/etc/resolv.conf` эксклюзивно резолвером провайдера, и при падении туннеля
+> DNS роутера умрёт. Резолверы настраиваются в `/etc/resolvconf.conf` (см. 6.4).
 
 Шаблоны: `config/awg0.conf.example`, `config/awg1.conf.example`.
 
@@ -332,35 +344,44 @@ grep -q "awg_foreign" /etc/iproute2/rt_tables || \
 ### 6.2. Policy-rules и маршруты
 
 ```bash
+sudo install -m 0755 scripts/awg-apply-rules.sh /usr/local/bin/awg-apply-rules.sh
 sudo install -m 0644 systemd/awg-rules.service /etc/systemd/system/awg-rules.service
+sudo install -d -m 0755 /etc/systemd/system/awg-quick@awg1.service.d
+sudo install -m 0644 systemd/awg-quick@awg1.service.d/after.conf \
+  /etc/systemd/system/awg-quick@awg1.service.d/after.conf
 sudo systemctl daemon-reload
 sudo systemctl enable --now awg-rules.service
 ```
 
-Юнит делает:
+`awg-rules.service` вызывает идемпотентный скрипт `awg-apply-rules.sh`, который:
 
-```sh
-ip rule add from 10.8.0.0/24 lookup awg_foreign priority 400
-ip route replace default dev awg1 table 100
-ip route replace 1.1.1.1/32 dev awg1
-ip route replace 8.8.8.8/32 dev awg1
-ip route replace 77.88.8.8/32 via 192.168.89.1 dev eth0
-```
+- добавляет (или оставляет одно) правило
+  `ip rule from 10.8.0.0/24 lookup awg_foreign priority 400`;
+- при живом `awg1` ставит `default dev awg1 metric 0 table 100` и
+  host-маршруты `1.1.1.1/32`, `8.8.8.8/32` через `awg1`;
+- всегда держит `blackhole default metric 1024 table 100` — fail-closed
+  страховку: если туннель упал или остановлен, трафик клиентов отбрасывается,
+  а не уходит напрямую через `eth0`;
+- добавляет `77.88.8.8/32 via <LAN_GW> dev <LAN_IF>` (Yandex DNS напрямую);
+- проверяет итоговое состояние и возвращает ненулевой код при ошибке.
 
-> В `systemd/awg-rules.service` жёстко зашиты `10.8.0.0/24`, `awg1` и `eth0`.
-> Если у вас другие имена интерфейсов или подсеть — отредактируйте `ExecStart`
-> перед установкой.
+Значения по умолчанию: `GATEWAY=192.168.89.1`, `WAN_IF=eth0`, `TABLE=100`,
+`TABLE_NAME=awg_foreign`, `TUN=awg1`. Если сеть другая, переопределите их
+переменными окружения в юните или отредактируйте скрипт.
 
-- `default dev awg1` в таблице 100 — весь клиентский трафик в VPN.
+- `default dev awg1` в таблице 100 — весь не-RU клиентский трафик в VPN.
 - RU-маршруты (шаг 7) добавляются в ту же таблицу через LAN-шлюз.
-- `sleep 5` в юните — чтобы интерфейсы успели подняться после загрузки.
-- `awg-rules` зависит от `awg-quick@awg0/awg1` через `After=`/`Wants=`.
+- `awg-rules.service` имеет `PartOf=awg-quick@awg0.service awg-quick@awg1.service`:
+  рестарт/остановка туннеля автоматически переприменяет правила.
+- Drop-in `awg-quick@awg1.service.d/after.conf` запускает
+  `systemctl --no-block restart awg-rules.service` сразу после поднятия `awg1`.
 
 Проверка:
 
 ```bash
 ip rule show | grep 400
 ip route show table 100 | head
+ip route show table 100 | grep -E '^(default|blackhole)'
 ```
 
 ### 6.3. NAT
@@ -379,7 +400,8 @@ sudo netfilter-persistent save
 > Проверяйте `iptables -t nat -S POSTROUTING` и при необходимости удаляйте
 > лишние через `-D` (или сразу используйте `-C` перед `-A`).
 
-Готовый пример — `config/rules.v4.example`. Правила сохраняются в
+Готовый пример только с NAT и MSS — `config/rules.v4.example`; полный шаблон
+с host-firewall — `config/iptables.rules.v4` (см. 6.5). Правила сохраняются в
 `/etc/iptables/rules.v4` и восстанавливаются `netfilter-persistent.service`
 при загрузке.
 
@@ -390,11 +412,53 @@ sudo iptables -t nat -S POSTROUTING
 sudo iptables -t mangle -S FORWARD
 ```
 
-> В этой инсталляции `ufw` не установлен; фильтрация — через
-> `iptables-persistent` (политика `ACCEPT`, NAT и MSS сохраняются в
-> `/etc/iptables/rules.v4`). Если вы включаете ufw, добавьте NAT
-> в `/etc/ufw/before.rules` и разрешите forward; иначе клиенты останутся без
+> В рабочей инсталляции `ufw` не установлен; фильтрация — через
+> `iptables-persistent`. Если вы включаете ufw, добавьте NAT в
+> `/etc/ufw/before.rules` и разрешите forward; иначе клиенты останутся без
 > интернета.
+
+### 6.4. DNS вне туннеля
+
+Установите конфигурацию openresolv, чтобы резолверы роутера не зависели от
+туннеля:
+
+```bash
+sudo install -m 0644 config/resolvconf.conf /etc/resolvconf.conf
+sudo resolvconf -u
+cat /etc/resolv.conf
+```
+
+Домашний шлюз `192.168.89.1` должен быть первым `nameserver`, `1.1.1.1` —
+запасным. Проверьте, что в `awg1.conf` нет строки `DNS =`:
+
+```bash
+grep -nE '^[[:space:]]*DNS[[:space:]]*=' /etc/amnezia/amneziawg/awg1.conf \
+  || echo "DNS= нет — ok"
+```
+
+### 6.5. Host-firewall
+
+```bash
+sudo cp /etc/iptables/rules.v4 "/root/rules.v4.bak.$(date +%F-%H%M%S)" 2>/dev/null || true
+sudo install -m 0644 config/iptables.rules.v4 /etc/iptables/rules.v4
+sudo install -m 0644 config/iptables.rules.v6 /etc/iptables/rules.v6
+sudo netfilter-persistent reload
+```
+
+> **Внимание.** `config/iptables.rules.v4` содержит `INPUT DROP`: SSH `22`,
+> HTTP `80` и панель `51821` разрешены только из LAN `192.168.89.0/24` и VPN
+> `10.8.0.0/24`, UDP `51820` — из интернета, `FORWARD` — только из
+> `10.8.0.0/24`. Проверьте свою подсеть и не применяйте файл удалённо, если не
+> уверены в доступе. Если на роутере уже есть правила (docker, ufw и т.п.),
+> добавляйте нужные блоки в существующий файл, а не заменяйте его целиком.
+
+Проверка:
+
+```bash
+sudo iptables -S INPUT
+sudo iptables -t nat -S POSTROUTING
+sudo netfilter-persistent save
+```
 
 ---
 
@@ -416,7 +480,20 @@ ip route show table 100 | wc -l
 Повторный — обычно 0–десятки изменений и занимает 1–3 секунды; в логе видно
 `Added N RU routes, removed M, unchanged K`.
 
-Cron (от root):
+Список сохраняется в `/var/lib/ru-routes/ru-aggregated.zone`, поэтому маршруты
+восстанавливаются при загрузке без сети. Установите systemd-юниты:
+
+```bash
+sudo install -m 0644 systemd/ru-routes.service /etc/systemd/system/ru-routes.service
+sudo install -m 0644 systemd/ru-routes-refresh.service /etc/systemd/system/ru-routes-refresh.service
+sudo install -m 0644 systemd/ru-routes-refresh.timer /etc/systemd/system/ru-routes-refresh.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now ru-routes.service ru-routes-refresh.timer
+```
+
+`ru-routes.service` применяет кэш при загрузке (`--restore`),
+`ru-routes-refresh.timer` скачивает новый список каждые 6 часов. Если не
+используете таймер, можно оставить cron (от root):
 
 ```bash
 sudo crontab -e
@@ -426,12 +503,16 @@ sudo crontab -e
 0 4 * * * flock -n /run/update-ru-routes.lock /usr/local/bin/update-ru-routes.sh >/dev/null 2>&1
 ```
 
-`flock` защищает от одновременного запуска с кнопкой в панели (панель тоже
-использует `/run/update-ru-routes.lock`).
+`flock -n /run/update-ru-routes.lock` защищает от одновременного запуска с
+кнопкой в панели; сам скрипт дополнительно берёт `/run/ru-routes-script.lock`.
+При неудачном скачивании скрипт применяет последний сохранённый кэш, а старые
+маршруты не удаляет.
 
 > В `scripts/update-ru-routes.sh` значения по умолчанию:
-> `GATEWAY=192.168.89.1`, `WAN_IF=eth0`, `TABLE=100`,
-> `RU_LIST=/tmp/ru-aggregated.zone`. Их можно переопределить переменными
+> `LOG_FILE=/var/log/ru-routes-update.log`, `TABLE=100`,
+> `GATEWAY=192.168.89.1`, `WAN_IF=eth0`,
+> `STATE_DIR=/var/lib/ru-routes`,
+> `RU_LIST=$STATE_DIR/ru-aggregated.zone`. Их можно переопределить переменными
 > окружения, не правя скрипт. `RU_URL` позволяет подменить источник списка
 > (например, для теста через `file://`).
 
@@ -447,8 +528,8 @@ sudo install -m 0600 -o "$PANEL_USER" -g "$PANEL_USER" panel/app.py "$PANEL_DIR/
 sudo rm -rf "$PANEL_DIR/awgweb"
 sudo cp -a panel/awgweb "$PANEL_DIR/awgweb"
 sudo chown -R "$PANEL_USER:$PANEL_USER" "$PANEL_DIR/awgweb"
-find "$PANEL_DIR/awgweb" -type d -exec chmod 0700 {} +
-find "$PANEL_DIR/awgweb" -type f -exec chmod 0600 {} +
+sudo find "$PANEL_DIR/awgweb" -type d -exec chmod 0700 {} +
+sudo find "$PANEL_DIR/awgweb" -type f -exec chmod 0600 {} +
 ```
 
 ### 8.2. Пароль
@@ -466,15 +547,14 @@ sudo chmod 600 "$PANEL_DIR/web.pass"
 
 ```bash
 sudo install -d -m 0755 -o "$PANEL_USER" -g "$PANEL_USER" "$PANEL_DIR/certs"
-cd "$PANEL_DIR/certs"
 sudo openssl req -x509 -newkey rsa:4096 -nodes -days 3650 \
-  -keyout server.key -out server.crt \
+  -keyout "$PANEL_DIR/certs/server.key" -out "$PANEL_DIR/certs/server.crt" \
   -subj "/CN=awg-router" \
   -addext "subjectAltName=IP:${ROUTER_IP},DNS:awg-router.local"
-sudo chown "$PANEL_USER:$PANEL_USER" server.key server.crt
-sudo chmod 600 server.key
-sudo chmod 644 server.crt
-cd -
+sudo chown "$PANEL_USER:$PANEL_USER" \
+  "$PANEL_DIR/certs/server.key" "$PANEL_DIR/certs/server.crt"
+sudo chmod 600 "$PANEL_DIR/certs/server.key"
+sudo chmod 644 "$PANEL_DIR/certs/server.crt"
 ```
 
 Сертификат самоподписанный, срок 10 лет. Браузер покажет предупреждение —
@@ -489,9 +569,9 @@ sudo systemctl enable --now awg-web.service
 sudo systemctl status awg-web.service --no-pager
 ```
 
-> В юните жёстко указаны `/home/pavelilyushin/awg-migration/web` и
-> `WEB_USER=pavelilyushin`. Если используете другого пользователя или каталог,
-> замените пути и логин в `systemd/awg-web.service` перед установкой.
+> В юните указаны `/opt/awg-web` и `WEB_USER=admin`. Если ставите панель в
+> другой каталог или используете другой логин, замените пути и `WEB_USER`
+> в `systemd/awg-web.service` перед установкой.
 
 Юнит запускает **gunicorn**:
 
@@ -506,13 +586,24 @@ sudo systemctl status awg-web.service --no-pager
 
 ```bash
 curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1:${PANEL_PORT}/          # 401
-curl -sk -u "$PANEL_USER:ПАРОЛЬ" -o /dev/null -w '%{http_code}\n' \
+curl -sk -u "$WEB_USER:ПАРОЛЬ" -o /dev/null -w '%{http_code}\n' \
   https://127.0.0.1:${PANEL_PORT}/                                                  # 200
+```
+
+Для редиректа `http://<роутер>/` → `https://<роутер>:51821/` установите
+отдельный сервис:
+
+```bash
+sudo install -m 0755 scripts/awg-http-redirect.py /usr/local/bin/awg-http-redirect.py
+sudo install -m 0644 systemd/awg-http-redirect.service /etc/systemd/system/awg-http-redirect.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now awg-http-redirect.service
 ```
 
 ### 8.5. Firewall (опционально)
 
-Если ufw активен:
+Если установлен host-firewall из 6.5, отдельно открывать порт панели не нужно.
+Если используется ufw:
 
 ```bash
 sudo ufw allow from "$LAN_NET" to any port "$PANEL_PORT" proto tcp
@@ -582,6 +673,8 @@ ruff check panel tests
 ```bash
 # Сервисы
 systemctl is-active awg-quick@awg0 awg-quick@awg1 awg-rules.service awg-web.service
+systemctl is-active awg-http-redirect.service ru-routes.service
+systemctl is-active awg-healthcheck.timer awg-backup.timer ru-routes-refresh.timer
 
 # Интерфейсы и handshake
 awg show
@@ -618,33 +711,114 @@ ls -1 /etc/amnezia/amneziawg/clients/*.conf 2>/dev/null | wc -l
 
 Внешний конфиг использует внешний IP (для подключения из интернета),
 локальный — адрес в LAN (для подключения дома). Если внешний IP динамический,
-панель кэширует последний известный и обновляет его раз в 60 секунд.
+панель кэширует последний известный IP (TTL 600 с) и обновляет его в фоне
+(опрос раз в 120 с).
 
 ---
 
-## 11. Откат и удаление
+## 11. Мониторинг, бэкапы и системная гигиена
+
+### 11.1. Healthcheck и бэкапы
+
+```bash
+sudo install -m 0755 scripts/awg-healthcheck.sh /usr/local/bin/awg-healthcheck.sh
+sudo install -m 0755 scripts/awg-backup.sh /usr/local/bin/awg-backup.sh
+sudo install -m 0644 systemd/awg-healthcheck.service /etc/systemd/system/awg-healthcheck.service
+sudo install -m 0644 systemd/awg-healthcheck.timer /etc/systemd/system/awg-healthcheck.timer
+sudo install -m 0644 systemd/awg-backup.service /etc/systemd/system/awg-backup.service
+sudo install -m 0644 systemd/awg-backup.timer /etc/systemd/system/awg-backup.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now awg-healthcheck.timer awg-backup.timer
+```
+
+`awg-healthcheck.timer` раз в минуту проверяет `awg1` (ping через туннель и
+handshake), таблицу 100 (`default dev awg1` и `blackhole`), число RU-маршрутов
+(≥ 1000) и `/healthz` панели. Упавшие компоненты перезапускаются с кулдауном
+10 минут; журнал — `/var/log/awg-health.log`. Остановленный вручную туннель
+healthcheck не воскрешает. Алерты можно подключить через исполняемый
+`/etc/awg-alert.sh` (текст передаётся первым аргументом).
+
+`awg-backup.timer` ежедневно в 03:30 создаёт архив конфигов, клиентов, юнитов,
+iptables, sysctl, скриптов и панели в `/var/backups/awg-router/` (хранятся 14
+последних, права `600`). Вывоз на другой хост настраивается в
+`/etc/awg-backup.env`: `RSYNC_TARGET=user@backup-host:/backups/awg-router`.
+
+### 11.2. Системная гигиена
+
+```bash
+sudo apt install -y unattended-upgrades fail2ban fake-hwclock nftables
+```
+
+Автообновления безопасности без автоматической перезагрузки:
+
+```bash
+sudo tee /etc/apt/apt.conf.d/20auto-upgrades >/dev/null <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+
+sudo tee /etc/apt/apt.conf.d/52awg-unattended.conf >/dev/null <<'EOF'
+Unattended-Upgrade::Automatic-Reboot "false";
+EOF
+
+sudo systemctl enable --now unattended-upgrades.service
+```
+
+Постоянный журнал (переживает перезагрузки, ограничен 200 МБ):
+
+```bash
+sudo install -d -m 0755 /etc/systemd/journald.conf.d
+sudo tee /etc/systemd/journald.conf.d/persistent.conf >/dev/null <<'EOF'
+[Journal]
+Storage=persistent
+SystemMaxUse=200M
+EOF
+sudo systemctl restart systemd-journald
+```
+
+Часы без RTC:
+
+```bash
+sudo systemctl enable --now fake-hwclock-load.service fake-hwclock-save.timer
+```
+
+fail2ban через nftables (ufw не используется):
+
+```bash
+sudo tee /etc/fail2ban/jail.d/amneziawg.conf >/dev/null <<'EOF'
+[DEFAULT]
+banaction = nftables
+
+[sshd]
+enabled = true
+EOF
+sudo systemctl restart fail2ban
+sudo fail2ban-client status sshd
+```
+
+---
+
+## 12. Откат и удаление
 
 Перед изменениями сохраните:
 
 ```bash
 sudo tar czf /root/awg-router-backup-$(date +%F).tgz \
   /etc/amnezia/amneziawg \
-  /etc/systemd/system/awg-web.service \
-  /etc/systemd/system/awg-rules.service \
-  /etc/systemd/system/amneziawg-ensure-module.service \
-  /etc/iptables/rules.v4 \
+  /etc/systemd/system \
+  /etc/iptables \
   /etc/sysctl.d/99-amneziawg-security.conf \
-  /usr/local/bin/update-ru-routes.sh \
-  /home/pavelilyushin/awg-migration/web/app.py \
-  /home/pavelilyushin/awg-migration/web/awgweb \
-  /home/pavelilyushin/awg-migration/web/web.pass \
-  /home/pavelilyushin/awg-migration/web/certs
+  /etc/resolvconf.conf \
+  /usr/local/bin \
+  /opt/awg-web
 ```
 
 Остановка:
 
 ```bash
-sudo systemctl disable --now awg-web.service awg-rules.service
+sudo systemctl disable --now awg-web.service awg-rules.service awg-http-redirect.service
+sudo systemctl disable --now ru-routes.service ru-routes-refresh.timer
+sudo systemctl disable --now awg-healthcheck.timer awg-backup.timer
 sudo systemctl disable --now awg-quick@awg0 awg-quick@awg1
 ```
 

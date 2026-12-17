@@ -46,6 +46,8 @@
 ```bash
 # Все сервисы
 systemctl is-active awg-quick@awg0 awg-quick@awg1 awg-rules.service awg-web.service
+systemctl is-active awg-http-redirect.service ru-routes.service
+systemctl is-active awg-healthcheck.timer awg-backup.timer ru-routes-refresh.timer
 
 # Интерфейсы, handshake, трафик
 awg show
@@ -80,6 +82,7 @@ sudo bash scripts/verify.sh
 | Интерфейс `awg1` | `journalctl -u awg-quick@awg1 -f` |
 | Правила маршрутизации | `journalctl -u awg-rules.service` |
 | Пересборка DKMS | `journalctl -u amneziawg-ensure-module.service` |
+| Healthcheck | `/var/log/awg-health.log` |
 | RU-обновления | `/var/log/ru-routes-update.log` |
 | DKMS-хук apt | `/var/log/amneziawg-ensure-module.log` |
 | Ошибки панели за час | `journalctl -u awg-web.service --since -1h \| grep -iE 'traceback\|error'` |
@@ -91,8 +94,9 @@ User-Agent. Пароль в лог не попадает.
 
 ## 3. Панель: поведение и ограничения
 
-- **Авторизация** — HTTP Basic. Пароль читается из `WEB_PASSWORD_FILE`
-  (по умолчанию `.../web.pass`, права `600`).
+- **Авторизация** — HTTP Basic. Логин задаётся `WEB_USER` (по умолчанию
+  `admin`), пароль читается из `WEB_PASSWORD_FILE` (по умолчанию
+  `/opt/awg-web/web.pass`, права `600`).
 - **Иконки** — `GET /favicon.ico` и `/apple-touch-icon*` отдаются без
   авторизации (`204`). iOS Safari запрашивает их отдельным процессом без
   Basic-кредов; если ответить `401`, появляется второе окно пароля сразу
@@ -130,7 +134,8 @@ User-Agent. Пароль в лог не попадает.
   кэш `/var/lib/awg-web/peer-info.json` (TTL 120 с, обновление раз в 45 с).
   Для внешних клиентов MAC недоступен — прочерк.
 - **Внешний IP** — определяется через `api.ipify.org` / `icanhazip.com` /
-  `ifconfig.me`, кэш 600 с, fallback в `/var/lib/awg-web/last-external-ip`.
+  `ifconfig.me`, кэш 600 с, фоновый опрос раз в 120 с, fallback в
+  `/var/lib/awg-web/last-external-ip`.
 - **Локальный endpoint** — `detect_internal()` берёт адрес LAN-интерфейса и
   **исключает адреса `awg0`/`awg1`**. Иначе `ip route get 1.1.1.1` вернул бы
   `src 10.71.107.82`, и локальный конфиг клиента указывал бы на адрес внутри
@@ -149,10 +154,10 @@ User-Agent. Пароль в лог не попадает.
 ### 4.1. Панель отвечает 401
 
 - Неверный логин/пароль. Логин задан в `WEB_USER` (по умолчанию
-  `pavelilyushin`).
+  `admin`).
 - Проверьте файл:
   ```bash
-  sudo cat /home/pavelilyushin/awg-migration/web/web.pass
+  sudo cat /opt/awg-web/web.pass
   sudo systemctl restart awg-web.service
   ```
 - Если пароль меняли — рестарт обязателен: он читается при старте процесса.
@@ -180,7 +185,7 @@ ss -ltnp | grep 51821
 - нет/просрочен сертификат или неверные права на `server.key`;
 - порт занят другим процессом;
 - синтаксическая ошибка в `app.py` или модулях `awgweb/` — проверьте:
-  `python3 -m compileall -q /home/pavelilyushin/awg-migration/web`.
+  `sudo python3 -m compileall -q /opt/awg-web`.
 
 ### 4.4. Клиент подключён, но нет handshake
 
@@ -297,8 +302,9 @@ command -v qrencode || sudo apt install -y qrencode
 ### 4.11. Панель медленно открывается
 
 Первый запрос после старта может занять ~0.6 с: панель определяет внешний IP.
-Далее ~0.2 с. Если `ifconfig.me` недоступен, используется последний известный
-IP из `/var/lib/awg-web/last-external-ip`.
+Далее ~0.2 с. Если все провайдеры (`api.ipify.org`, `icanhazip.com`,
+`ifconfig.me`) недоступны, используется последний известный IP из
+`/var/lib/awg-web/last-external-ip`.
 
 ### 4.12. Растёт journal/логи
 
@@ -382,7 +388,7 @@ sudo netfilter-persistent save
 
 Бэкап делает `awg-backup.timer` ежедневно в 03:30 в `/var/backups/awg-router/`
 (14 последних архивов, права `600`). В архив входят конфиги AWG, клиенты,
-iptables, sysctl, юниты, скрипты, панель с сертами и crontab.
+iptables, sysctl, юниты, скрипты, панель с сертами и снимок SQLite-базы.
 
 ```bash
 sudo systemctl start awg-backup.service     # сделать сейчас
@@ -407,7 +413,7 @@ sudo tar czf /root/awg-router-backup-$(date +%F).tgz \
   /etc/sysctl.d/99-amneziawg-security.conf \
   /etc/resolvconf.conf \
   /usr/local/bin \
-  /home/pavelilyushin/awg-migration/web
+  /opt/awg-web
 ```
 
 Восстановление:
@@ -434,11 +440,12 @@ pytest
 ruff check panel tests
 ```
 
-Затем скопируйте каталог `panel/` и скрипт на роутер (с Mac):
+Затем скопируйте каталог `panel/` и скрипт на роутер (с Mac; замените
+`user` на своего SSH-пользователя):
 
 ```bash
-scp -r panel scripts/deploy-panel.sh pavelilyushin@192.168.89.245:/tmp/
-ssh pavelilyushin@192.168.89.245 \
+scp -r panel scripts/deploy-panel.sh user@192.168.89.245:/tmp/
+ssh user@192.168.89.245 \
   'echo <пароль_sudo> | sudo -S -p "" bash /tmp/deploy-panel.sh /tmp/panel'
 ```
 
@@ -452,17 +459,21 @@ sudo bash scripts/deploy-panel.sh panel
 
 1. делает бэкап текущего `app.py` и пакета `awgweb/` → `*.bak.<timestamp>`;
 2. проверяет синтаксис `app.py` и всех модулей `awgweb/`;
-3. устанавливает `app.py` с правами `600` и владельцем `pavelilyushin`,
-   копирует пакет `awgweb/` (включая шаблоны);
+3. устанавливает `app.py` с правами `600` и владельцем `root` (или
+   `PANEL_USER`), копирует пакет `awgweb/` (включая шаблоны);
 4. перезапускает `awg-web.service` и проверяет `401` без пароля и `200`
    с паролем; при неудаче откатывает бэкап.
+
+Каталог и логин для проверок скрипт берёт из переменных `PANEL_DIR` /
+`WEB_USER` или из установленного `/etc/systemd/system/awg-web.service`
+(по умолчанию `/opt/awg-web` и `admin`).
 
 Ручной откат:
 
 ```bash
-cd /home/pavelilyushin/awg-migration/web
-sudo cp -a app.py.bak.<timestamp> app.py
-sudo rm -rf awgweb && sudo cp -a awgweb.bak.<timestamp> awgweb
+sudo cp -a /opt/awg-web/app.py.bak.<timestamp> /opt/awg-web/app.py
+sudo rm -rf /opt/awg-web/awgweb
+sudo cp -a /opt/awg-web/awgweb.bak.<timestamp> /opt/awg-web/awgweb
 sudo systemctl restart awg-web.service
 ```
 
@@ -473,9 +484,9 @@ sudo systemctl restart awg-web.service
 ## 7. Смена пароля панели
 
 ```bash
-printf '%s\n' 'НОВЫЙ_ПАРОЛЬ' | sudo tee /home/pavelilyushin/awg-migration/web/web.pass >/dev/null
-sudo chown pavelilyushin:pavelilyushin /home/pavelilyushin/awg-migration/web/web.pass
-sudo chmod 600 /home/pavelilyushin/awg-migration/web/web.pass
+printf '%s\n' 'НОВЫЙ_ПАРОЛЬ' | sudo tee /opt/awg-web/web.pass >/dev/null
+sudo chown root:root /opt/awg-web/web.pass
+sudo chmod 600 /opt/awg-web/web.pass
 sudo systemctl restart awg-web.service
 ```
 
@@ -487,14 +498,14 @@ sudo systemctl restart awg-web.service
 ## 8. Замена TLS-сертификата
 
 ```bash
-cd /home/pavelilyushin/awg-migration/web/certs
 sudo openssl req -x509 -newkey rsa:4096 -nodes -days 3650 \
-  -keyout server.key -out server.crt \
+  -keyout /opt/awg-web/certs/server.key \
+  -out /opt/awg-web/certs/server.crt \
   -subj "/CN=awg-router" \
   -addext "subjectAltName=IP:192.168.89.245,DNS:awg-router.local"
-sudo chown pavelilyushin:pavelilyushin server.key server.crt
-sudo chmod 600 server.key
-sudo chmod 644 server.crt
+sudo chown root:root /opt/awg-web/certs/server.key /opt/awg-web/certs/server.crt
+sudo chmod 600 /opt/awg-web/certs/server.key
+sudo chmod 644 /opt/awg-web/certs/server.crt
 sudo systemctl restart awg-web.service
 ```
 
@@ -596,7 +607,7 @@ sudo bash scripts/verify.sh
 - TLS самоподписанный: это защищает канал от пассивного прослушивания,
   но не от подмены. Для строгой проверки добавьте свой CA в доверенные.
 - Приватные ключи (`awg0.conf`, `awg1.conf`, `clients/*.conf`,
-  `certs/server.key`) — только `600`, владелец `root`/`pavelilyushin`.
+  `certs/server.key`) — только `600`, владелец `root`.
 - Старые артефакты установщика из `/root/awg` упакованы в
   `/root/awg-installer-archive-*.tgz` (`600`).
 - Бэкапы содержат секреты — храните их зашифрованными.

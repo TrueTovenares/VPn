@@ -11,7 +11,11 @@ umask 077
 DEST="${DEST:-/var/backups/awg-router}"
 KEEP="${KEEP:-14}"
 TS="$(date '+%Y%m%d-%H%M%S')"
-PANEL_DIR="${PANEL_DIR:-/home/pavelilyushin/awg-migration/web}"
+UNIT_FILE=/etc/systemd/system/awg-web.service
+if [ -z "${PANEL_DIR:-}" ] && [ -r "$UNIT_FILE" ]; then
+    PANEL_DIR="$(sed -n 's/^WorkingDirectory=//p' "$UNIT_FILE" | head -n 1 || true)"
+fi
+PANEL_DIR="${PANEL_DIR:-/opt/awg-web}"
 
 mkdir -p "$DEST"
 

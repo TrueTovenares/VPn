@@ -23,7 +23,7 @@
 
 | Документ | Тип | Для чего |
 |---|---|---|
-| [INSTALL.md](INSTALL.md) | учебник / getting started | пошаговая установка с нуля на чистую Debian 13: пакеты, AmneziaWG, маршрутизация, панель, первый клиент |
+| [INSTALL.md](INSTALL.md) | учебник / getting started | пошаговая установка с нуля на чистую Debian 13: пакеты, AmneziaWG, маршрутизация, панель, первый клиент, мониторинг и бэкапы |
 | [OPERATIONS.md](OPERATIONS.md) | руководство / runbook | ежедневная проверка, логи, типовые проблемы, бэкапы, обновление панели, безопасность |
 | [AI_PROMPT.md](AI_PROMPT.md) | справочник | готовый промт для ИИ-агента, чтобы воссоздать проект на другой плате или сети |
 | [AUDIT-2026-12-16.md](AUDIT-2026-12-16.md) | исторический отчёт | результаты аудита живой инсталляции и статус P0/P1/P2 на 16.12.2026 |
@@ -32,13 +32,15 @@
 
 ## С чего начать
 
-- **Ставите роутер с нуля** → [INSTALL.md](INSTALL.md), разделы 0–10.
+- **Ставите роутер с нуля** → [INSTALL.md](INSTALL.md), разделы 0–11.
 - **Роутер уже работает** → [OPERATIONS.md](OPERATIONS.md), раздел 1
   «Быстрая проверка состояния» и `sudo bash scripts/verify.sh`.
 - **Что-то сломалось** → [OPERATIONS.md](OPERATIONS.md), раздел 4
   «Типовые проблемы».
 - **Меняете панель** → `pytest && ruff check panel tests`, затем
-  [OPERATIONS.md](OPERATIONS.md), раздел 6 «Обновление панели».
+  [OPERATIONS.md](OPERATIONS.md), раздел 6 «Обновление панели». Каталог и
+  логин по умолчанию (`/opt/awg-web`, `admin`) меняются через `PANEL_DIR` и
+  `WEB_USER` или в `systemd/awg-web.service`.
 - **Восстанавливаете проект заново** → [AI_PROMPT.md](AI_PROMPT.md).
 
 ## Быстрые ссылки
@@ -59,7 +61,7 @@ sudo bash scripts/deploy-panel.sh panel
 
 | Что | Путь |
 |---|---|
-| Панель | `/home/pavelilyushin/awg-migration/web/` |
+| Панель | `/opt/awg-web/` |
 | Конфиги AWG | `/etc/amnezia/amneziawg/` |
 | Клиентские конфиги | `/etc/amnezia/amneziawg/clients/` |
 | Статистика и кэши панели | `/var/lib/awg-web/` |

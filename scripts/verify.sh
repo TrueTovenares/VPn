@@ -3,9 +3,16 @@
 # Запуск: sudo bash scripts/verify.sh
 set -u
 
-PANEL_DIR="${PANEL_DIR:-/home/pavelilyushin/awg-migration/web}"
+UNIT_FILE=/etc/systemd/system/awg-web.service
+if [ -z "${PANEL_DIR:-}" ] && [ -r "$UNIT_FILE" ]; then
+    PANEL_DIR="$(sed -n 's/^WorkingDirectory=//p' "$UNIT_FILE" | head -n 1 || true)"
+fi
+PANEL_DIR="${PANEL_DIR:-/opt/awg-web}"
 PANEL_PORT="${PANEL_PORT:-51821}"
-PANEL_USER="${PANEL_USER:-pavelilyushin}"
+if [ -z "${WEB_USER:-}" ] && [ -r "$UNIT_FILE" ]; then
+    WEB_USER="$(sed -n 's/^Environment=WEB_USER=//p' "$UNIT_FILE" | head -n 1 | tr -d '"' || true)"
+fi
+WEB_USER="${WEB_USER:-admin}"
 BASE="https://127.0.0.1:${PANEL_PORT}"
 PASS="$(cat "$PANEL_DIR/web.pass" 2>/dev/null || true)"
 
@@ -81,7 +88,7 @@ echo "== Панель =="
 REDIR="$(curl -s -o /dev/null -w '%{redirect_url}' http://127.0.0.1/ 2>/dev/null || true)"
 case "$REDIR" in https://*:51821/*) ok "редирект на HTTPS-панель" ;; *) bad "редирект ведёт на $REDIR" ;; esac
 if [ -n "$PASS" ]; then
-    [ "$(code -u "$PANEL_USER:$PASS" "$BASE/")" = "200" ] \
+    [ "$(code -u "$WEB_USER:$PASS" "$BASE/")" = "200" ] \
         && ok "auth -> 200" || bad "auth -> 200"
 else
     bad "web.pass пуст или недоступен"

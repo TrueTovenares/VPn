@@ -63,17 +63,24 @@ split-routing по России и собственной веб-панелью 
 - systemd/awg-web.service              — systemd-юнит панели (gunicorn)
 - panel/web.pass.example               — пример файла пароля
 - systemd/awg-rules.service            — policy-rule + маршруты
+- systemd/awg-quick@awg1.service.d/after.conf — переприменение правил после старта awg1
+- systemd/ru-routes.service, ru-routes-refresh.{service,timer}
 - systemd/amneziawg-ensure-module.service
+- systemd/awg-healthcheck.{service,timer}, awg-backup.{service,timer}
+- systemd/awg-http-redirect.service
 - scripts/amneziawg-ensure-module      — пересборка DKMS после ядра
 - scripts/update-ru-routes.sh          — обновление RU-маршрутов
 - scripts/awg-apply-rules.sh           — идемпотентное применение правил
 - scripts/awg-backup.sh                — бэкап + SQLite online backup
 - scripts/awg-healthcheck.sh           — healthcheck и авто-восстановление
+- scripts/awg-http-redirect.py         — редирект :80 → HTTPS-панель
 - scripts/deploy-panel.sh              — безопасное обновление панели
 - scripts/verify.sh                    — read-only health check
 - config/99-amneziawg-security.conf    — sysctl
 - config/rt_tables                     — именованная таблица 100
-- config/rules.v4.example              — NAT + MSS
+- config/resolvconf.conf               — DNS вне туннеля
+- config/iptables.rules.v4, .v6        — host-firewall
+- config/rules.v4.example              — минимальный пример NAT + MSS
 - config/awg0.conf.example             — шаблон серверного интерфейса
 - config/awg1.conf.example             — шаблон upstream
 - docs/README.md                       — навигация по документации
@@ -106,7 +113,8 @@ split-routing по России и собственной веб-панелью 
 Этап 1. Базовые пакеты
 - apt update && apt install: python3, python3-flask, python3-werkzeug,
   gunicorn, qrencode, iptables, iptables-persistent, netfilter-persistent,
-  dkms, build-essential, linux-headers-rpi-v8 (или подходящие под ядро).
+  openresolv, dkms, build-essential, linux-headers-rpi-v8 (или подходящие
+  под ядро).
 
 Этап 2. AmneziaWG
 - Подключи Amnezia PPA (Ubuntu noble) с ключом
@@ -118,41 +126,51 @@ split-routing по России и собственной веб-панелью 
 
 Этап 3. Sysctl
 - Установи config/99-amneziawg-security.conf, выполни sysctl --system.
-- Проверь net.ipv4.ip_forward=1 и rp_filter=2.
+- Проверь net.ipv4.ip_forward=1, rp_filter=2 и tcp_mtu_probing=1.
 
 Этап 4. Интерфейсы
-- Создай /etc/amnezia/amneziawg (0750 root:pavelilyushin) и clients (0700).
+- Создай /etc/amnezia/amneziawg (0750 root:root) и clients (0700).
 - awg0.conf: Address 10.8.0.1/24, ListenPort 51820, PrivateKey,
   MTU 1280. Без Table = off.
-- awg1.conf: полный конфиг провайдера + `Table = off`.
+- awg1.conf: полный конфиг провайдера + `Table = off`, без строки `DNS =`.
+- DNS роутера: openresolv + /etc/resolvconf.conf (LAN-шлюз первым,
+  1.1.1.1 запасным), чтобы DNS не зависел от туннеля.
 - Права 600 root:root на оба файла.
 - systemctl enable --now awg-quick@awg1, затем awg-quick@awg0.
 - Проверь `awg show`.
 
 Этап 5. Маршрутизация и NAT
 - Добавь `100 awg_foreign` в /etc/iproute2/rt_tables (если нет).
-- Установи awg-rules.service, enable --now.
-- Проверь: ip rule (priority 400), default dev awg1 в table 100,
-  `ip route get 77.88.8.8` → via LAN-шлюз (маршрут без via не работает).
-- NAT: MASQUERADE 10.8.0.0/24 в eth0 и awg1; MSS 1240 на awg1.
+- Установи awg-apply-rules.sh в /usr/local/bin, awg-rules.service и
+  drop-in awg-quick@awg1.service.d/after.conf, затем enable --now awg-rules.
+- Проверь: ip rule (priority 400), default dev awg1 и blackhole default
+  в table 100, `ip route get 77.88.8.8` → via LAN-шлюз (маршрут без via
+  не работает).
+- NAT: MASQUERADE 10.8.0.0/24 в eth0 и awg1; MSS 1240 на awg1; при
+  необходимости применить config/iptables.rules.v4 и .v6.
 - Сохрани: netfilter-persistent save.
 
 Этап 6. RU-маршруты
 - Установи update-ru-routes.sh в /usr/local/bin, запусти вручную.
 - Скрипт инкрементальный: добавляет только новые сети, удаляет только
-  исчезнувшие, неизменённые маршруты не перестраивает.
+  исчезнувшие, неизменённые маршруты не перестраивает; кэш списка —
+  /var/lib/ru-routes/ru-aggregated.zone.
+- Установи ru-routes.service (--restore из кэша при старте) и
+  ru-routes-refresh.timer (скачивание каждые 6 ч). Cron 0 4 * * * с
+  flock -n /run/update-ru-routes.lock — опциональная альтернатива.
 - Проверь /var/log/ru-routes-update.log и количество маршрутов в table 100;
   второй запуск должен дать added 0, removed 0 за 1–3 с.
-- Добавь cron 0 4 * * * с flock -n /run/update-ru-routes.lock.
 
 Этап 7. Панель
-- Создай /home/<user>/awg-migration/web (0700).
+- Создай /opt/awg-web (0700, владелец root — сервис панели работает от root).
 - Установи panel/app.py (0600) и каталог panel/awgweb/ (каталоги 0700,
-  файлы 0600, владелец PANEL_USER), создай web.pass (0600) с паролем
-  пользователя.
+  файлы 0600, владелец root), создай web.pass (0600) с паролем пользователя;
+  если каталог или логин другие, скорректируй юнит (WEB_USER) и пути.
 - Сгенерируй self-signed сертификат (RSA 4096, 10 лет, SAN IP+DNS),
   server.key 600, server.crt 644.
-- Установи awg-web.service, daemon-reload, enable --now.
+- Установи awg-web.service (путь /opt/awg-web, WEB_USER=admin по умолчанию),
+  awg-http-redirect.service, awg-healthcheck.timer, awg-backup.timer,
+  daemon-reload, enable --now.
 - Панель должна слушать 0.0.0.0:51821 через gunicorn:
   --workers 1 --threads 8 --worker-class gthread,
   --timeout 180, TLS certfile/keyfile, Restart=always.
@@ -179,7 +197,8 @@ split-routing по России и собственной веб-панелью 
 ====================================================================
 6. КРИТЕРИИ ПРИЁМКИ
 ====================================================================
-- awg-quick@awg0, awg-quick@awg1, awg-rules, awg-web — active и enabled.
+- awg-quick@awg0, awg-quick@awg1, awg-rules, awg-web, awg-http-redirect,
+  ru-routes — active и enabled; таймеры healthcheck/backup/ru-routes active.
 - `awg show` показывает оба интерфейса; у awg1 есть handshake с провайдером.
 - `ip rule` содержит правило 400; table 100 содержит default dev awg1
   и тысячи RU-маршрутов via LAN-шлюз.
@@ -192,7 +211,7 @@ split-routing по России и собственной веб-панелью 
   (192.168.89.245), НЕ 10.71.107.82 и НЕ 0.0.0.0.
 - После создания и удаления тестового клиента число пиров в awg0.conf,
   live-пиров и клиентских файлов возвращается к исходному.
-- RU-обновление работает вручную и по cron; лог пишется.
+- RU-обновление работает вручную и по таймеру (или cron); лог пишется.
 - Повторный запуск RU-скрипта без изменений в списке: added 0, removed 0,
   unchanged ~8600, 1–3 с; таблица не перестраивается.
 - Перезагрузка RPi не ломает VPN и панель (спроси разрешение перед reboot).
@@ -216,9 +235,8 @@ split-routing по России и собственной веб-панелью 
   откати изменения и сообщи.
 - При потере SSH-доступа: не перезагружай, проверь ip route/ip rule,
   верни Table = off на awg1, удали конфликтующие правила.
-- При падении панели: journalctl -u awg-web, python3 -m compileall -q
-  /home/<user>/awg-migration/web, проверь права на server.key и web.pass,
-  затем restart.
+- При падении панели: journalctl -u awg-web, sudo python3 -m compileall -q
+  /opt/awg-web, проверь права на server.key и web.pass, затем restart.
 - При отсутствии handshake awg1: проверь Endpoint, ключи, обфускацию,
   UDP до провайдера, статус провайдера.
 
@@ -236,6 +254,10 @@ split-routing по России и собственной веб-панелью 
   не найдёт 77.88.8.8).
 - NAT: MASQUERADE 10.8.0.0/24 out eth0 и awg1.
 - MSS: TCPMSS --set-mss 1240 для awg1.
+- Host-firewall: INPUT DROP, SSH/HTTP/панель (22/80/51821) только из LAN и
+  VPN, UDP 51820 из интернета, FORWARD только из 10.8.0.0/24.
+- DNS: openresolv + /etc/resolvconf.conf (LAN-шлюз первым, 1.1.1.1
+  запасным); в awg1.conf нет DNS=.
 - RU: table 100, маршруты via LAN-шлюз, обновление из
   https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone
   инкрементально (diff: add new / del gone, без полной перестройки).
@@ -290,7 +312,8 @@ AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 Endpoint = <external|internal>:51820
 
-- external = внешний IP (ifconfig.me, кэш 60 с, fallback в файл);
+- external = внешний IP (api.ipify.org / icanhazip.com / ifconfig.me,
+  кэш 600 с, фоновый опрос раз в 120 с, fallback в файл);
 - internal = LAN-адрес роутера. Функция detect_internal() обязана
   ИСКЛЮЧАТЬ адреса awg0/awg1: при policy-routing `ip route get 1.1.1.1`
   возвращает src 10.71.107.82 (адрес awg1), и такой endpoint бесполезен
@@ -301,7 +324,8 @@ Endpoint = <external|internal>:51820
 - gunicorn, --workers 1 --threads 8 --worker-class gthread,
   --bind 0.0.0.0:51821, TLS, --timeout 180, --graceful-timeout 30,
   --keep-alive 5, access/error log в journal, Restart=always.
-- Пароль — через WEB_PASSWORD_FILE, не через Environment.
+- Пароль — через WEB_PASSWORD_FILE, не через Environment; путь /opt/awg-web,
+  логин по умолчанию admin (меняется через WEB_USER и путь в юните).
 
 9.4. Эксплуатация
 - Бэкап: tar с /etc/amnezia/amneziawg, юнитами, rules.v4, sysctl,
