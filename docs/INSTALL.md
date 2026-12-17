@@ -1,12 +1,41 @@
-# Ручная установка AWG Router с нуля
+# Установка AWG Router с нуля
 
 Пошаговая инструкция для чистой **Debian 13 (trixie) arm64** на Raspberry Pi 4.
-Все команды выполняются от пользователя с `sudo` (в примерах — `pavelilyushin`).
+
+| | |
+|---|---|
+| **Назначение** | установка роутера и веб-панели на чистую систему |
+| **Аудитория** | администратор с доступом по SSH и `sudo` |
+| **Требуется** | Raspberry Pi 4, Debian 13 arm64, upstream-конфиг провайдера, пароль панели |
+| **Связанные документы** | [README](../README.md), [OPERATIONS](OPERATIONS.md), [документация](README.md) |
 
 > **Внимание.** Установка меняет сетевую конфигурацию. Если вы подключены к
 > роутеру по SSH, не меняйте маршрут по умолчанию и не включайте
 > `Table = off`/`Table = auto` необдуманно: можно потерять доступ.
 > Делайте бэкапы конфигов перед правками.
+
+## Содержание
+
+- [0. Переменные](#0-переменные)
+- [1. Подготовка системы](#1-подготовка-системы)
+- [2. Базовые пакеты](#2-базовые-пакеты)
+- [3. Установка AmneziaWG](#3-установка-amneziawg)
+- [4. Sysctl](#4-sysctl)
+- [5. Интерфейсы AmneziaWG](#5-интерфейсы-amneziawg)
+- [6. Маршрутизация и NAT](#6-маршрутизация-и-nat)
+- [7. RU-маршруты](#7-ru-маршруты)
+- [8. Веб-панель](#8-веб-панель)
+  - [8.1. Каталог и исходник](#81-каталог-и-исходник)
+  - [8.2. Пароль](#82-пароль)
+  - [8.3. TLS-сертификат](#83-tls-сертификат)
+  - [8.4. Юнит и запуск](#84-юнит-и-запуск)
+  - [8.5. Firewall (опционально)](#85-firewall-опционально)
+  - [8.6. Константы конфигурации](#86-константы-конфигурации)
+  - [8.7. Локальные проверки](#87-локальные-проверки)
+- [9. Проверка после установки](#9-проверка-после-установки)
+- [10. Первый клиент](#10-первый-клиент)
+- [11. Откат и удаление](#11-откат-и-удаление)
+- [См. также](#см-также)
 
 ---
 
@@ -494,27 +523,34 @@ sudo ufw allow "$AWG_PORT"/udp
 
 ### 8.6. Константы конфигурации
 
-Если ваша сеть отличается от `192.168.89.0/24`, поправьте в
+Если ваша сеть отличается от `192.168.89.0/24`, поправьте значения в
 `panel/awgweb/core/config.py` (класс `PanelConfig`):
 
-| Константа | Значение по умолчанию | Комментарий |
+| Поле `PanelConfig` | Значение по умолчанию | Комментарий |
 |---|---|---|
-| `CONFIG_DIR` | `/etc/amnezia/amneziawg` | каталог конфигов |
-| `AWG_CONF` | `.../awg0.conf` | серверный интерфейс |
-| `AWG1_CONF` | `.../awg1.conf` | upstream |
-| `CLIENTS_DIR` | `.../clients` | клиентские `.conf` |
-| `RU_TABLE` | `100` | таблица RU-маршрутов |
-| `RU_GATEWAY` | `192.168.89.1` | LAN-шлюз |
-| `RU_LIST_FILE` | `/tmp/ru-aggregated.zone` | скачанный список |
-| `RU_LOG` | `/var/log/ru-routes-update.log` | лог |
-| `RU_SCRIPT` | `/usr/local/bin/update-ru-routes.sh` | скрипт |
-| `PEER_INFO_FILE` | `/var/lib/awg-web/peer-info.json` | кэш MAC |
-| `EXT_IP_CACHE_FILE` | `/var/lib/awg-web/last-external-ip` | последний внешний IP |
-| `HS_OK_AGE` / `HS_ERR_AGE` | `180` / `86400` | пороги цвета handshake |
-| `IFACE_SERVICES` | `awg-quick@awg0/awg1` | юниты интерфейсов |
-| `next_ip()` | `10.8.0.2–254` | подсеть клиентов |
-| `detect_external()` | `ifconfig.me`, кэш 60 с | внешний IP для конфига |
-| `detect_internal()` | LAN IP (`192.168.89.245`) | адрес для локального конфига; адреса `awg0`/`awg1` исключаются |
+| `config_dir` | `/etc/amnezia/amneziawg` | каталог конфигов |
+| `awg_conf` | `<config_dir>/awg0.conf` | серверный интерфейс |
+| `awg1_conf` | `<config_dir>/awg1.conf` | upstream |
+| `clients_dir` | `<config_dir>/clients` | клиентские `.conf` |
+| `ru_table` | `100` | таблица RU-маршрутов |
+| `ru_gateway` | `192.168.89.1` | LAN-шлюз |
+| `ru_list_file` | `/var/lib/ru-routes/ru-aggregated.zone` | кэш скачанного списка |
+| `ru_log` | `/var/log/ru-routes-update.log` | лог |
+| `ru_script` | `/usr/local/bin/update-ru-routes.sh` | скрипт |
+| `ru_lock` | `/run/update-ru-routes.lock` | lock-файл обновления |
+| `peer_db` | `/var/lib/awg-web/peers.db` | SQLite-статистика |
+| `peer_info_file` | `/var/lib/awg-web/peer-info.json` | кэш MAC |
+| `ext_ip_cache_file` | `/var/lib/awg-web/last-external-ip` | последний внешний IP |
+| `hs_ok_age` / `hs_err_age` | `180` / `86400` | пороги цвета handshake |
+| `iface_services` | `awg0: awg-quick@awg0`, `awg1: awg-quick@awg1` | юниты интерфейсов |
+| `subnet_prefix` | `10.8.0.` | подсеть клиентов (`next_ip()` → `10.8.0.2–254`) |
+| `dns` / `mtu` | `1.1.1.1` / `1280` | параметры клиентских конфигов |
+| `history_step` | `120` | период выборки статистики, с |
+| `fail_max` / `fail_window` | `10` / `600` | rate-limit входов |
+
+Внешний IP определяется через `api.ipify.org` / `icanhazip.com` /
+`ifconfig.me` с кэшем 600 с; локальный endpoint берётся из LAN-адреса
+роутера (`192.168.89.245`), адреса `awg0`/`awg1` исключаются.
 
 > `detect_internal()` важен: при policy-routing `ip route get 1.1.1.1` может
 > вернуть `src 10.71.107.82` (адрес `awg1`). Такой адрес нельзя выдавать
@@ -526,6 +562,18 @@ sudo ufw allow "$AWG_PORT"/udp
 Переменные окружения панели: `WEB_PORT` (51821), `WEB_BIND` (0.0.0.0),
 `WEB_USER`, `WEB_PASSWORD`/`WEB_PASSWORD_FILE`, `WEB_TLS_CERT`, `WEB_TLS_KEY`,
 `AWG_LISTEN_PORT`, `EXTERNAL_ENDPOINT`, `INTERNAL_ENDPOINT`.
+
+### 8.7. Локальные проверки
+
+Перед установкой или обновлением панели прогоните тесты и линтер на машине
+разработчика:
+
+```bash
+pytest
+ruff check panel tests
+```
+
+Ожидается `57 passed` и отсутствие замечаний `ruff`.
 
 ---
 
@@ -612,3 +660,12 @@ sudo netfilter-persistent save
 > Не удаляйте `awg1`, пока не убедились, что доступ к роутеру не зависит от
 > VPN. В этой схеме SSH идёт через `eth0`, но проверьте `ip route` перед
 > изменениями.
+
+---
+
+## См. также
+
+- [README.md](../README.md) — обзор проекта, архитектура, тесты.
+- [OPERATIONS.md](OPERATIONS.md) — эксплуатация, диагностика, обновление панели.
+- [docs/README.md](README.md) — навигация по всей документации.
+- [AI_PROMPT.md](AI_PROMPT.md) — промт для воссоздания проекта ИИ-агентом.

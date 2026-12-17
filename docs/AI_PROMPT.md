@@ -1,10 +1,26 @@
 # Промт для ИИ: воссоздать AWG Router с нуля
 
-Ниже — готовый промт, который можно передать ИИ-агенту с доступом к серверу
-(SSH/shell) или к репозиторию. Он описывает цель, ограничения, порядок работ
-и критерии приёмки.
+| | |
+|---|---|
+| **Назначение** | воспроизвести проект на чистой Raspberry Pi 4 или другой сети с помощью ИИ-агента |
+| **Аудитория** | владелец устройства, ИИ-ассистент с доступом к SSH или репозиторию |
+| **Требуется** | параметры LAN, upstream-конфиг провайдера, логин и пароль панели |
+| **Связанные документы** | [README](../README.md), [INSTALL](INSTALL.md), [OPERATIONS](OPERATIONS.md) |
 
-Скопируйте текст из блока ниже целиком.
+## Содержание
+
+- [Назначение](#назначение)
+- [Промт](#промт)
+- [Как пользоваться промтом](#как-пользоваться-промтом)
+- [См. также](#см-также)
+
+## Назначение
+
+Готовый промт для ИИ-агента с доступом к серверу (SSH/shell) или к
+репозиторию. Он описывает цель, ограничения, порядок работ и критерии
+приёмки. Скопируйте текст из блока ниже целиком.
+
+## Промт
 
 ````text
 Ты — senior Linux/network engineer. Воссоздай проект «AWG Router» на чистой
@@ -40,13 +56,19 @@ split-routing по России и собственной веб-панелью 
 3. АРТЕФАКТЫ ПРОЕКТА
 ====================================================================
 Если у тебя есть этот репозиторий, используй файлы КАК ЕСТЬ:
-- panel/app.py                         — исходник панели (эталон)
+- panel/app.py                         — точка входа gunicorn (app:app)
+- panel/awgweb/                        — пакет панели: core/, services/, web/, templates/
+- pyproject.toml                       — зависимости, ruff, pytest
+- tests/                               — pytest-тесты (57 тестов)
 - systemd/awg-web.service              — systemd-юнит панели (gunicorn)
 - panel/web.pass.example               — пример файла пароля
 - systemd/awg-rules.service            — policy-rule + маршруты
 - systemd/amneziawg-ensure-module.service
 - scripts/amneziawg-ensure-module      — пересборка DKMS после ядра
 - scripts/update-ru-routes.sh          — обновление RU-маршрутов
+- scripts/awg-apply-rules.sh           — идемпотентное применение правил
+- scripts/awg-backup.sh                — бэкап + SQLite online backup
+- scripts/awg-healthcheck.sh           — healthcheck и авто-восстановление
 - scripts/deploy-panel.sh              — безопасное обновление панели
 - scripts/verify.sh                    — read-only health check
 - config/99-amneziawg-security.conf    — sysctl
@@ -54,6 +76,7 @@ split-routing по России и собственной веб-панелью 
 - config/rules.v4.example              — NAT + MSS
 - config/awg0.conf.example             — шаблон серверного интерфейса
 - config/awg1.conf.example             — шаблон upstream
+- docs/README.md                       — навигация по документации
 - docs/INSTALL.md                      — подробная ручная инструкция
 - docs/OPERATIONS.md                   — эксплуатация и диагностика
 
@@ -124,7 +147,9 @@ split-routing по России и собственной веб-панелью 
 
 Этап 7. Панель
 - Создай /home/<user>/awg-migration/web (0700).
-- Установи app.py (0600), создай web.pass (0600) с паролем пользователя.
+- Установи panel/app.py (0600) и каталог panel/awgweb/ (каталоги 0700,
+  файлы 0600, владелец PANEL_USER), создай web.pass (0600) с паролем
+  пользователя.
 - Сгенерируй self-signed сертификат (RSA 4096, 10 лет, SAN IP+DNS),
   server.key 600, server.crt 644.
 - Установи awg-web.service, daemon-reload, enable --now.
@@ -191,8 +216,9 @@ split-routing по России и собственной веб-панелью 
   откати изменения и сообщи.
 - При потере SSH-доступа: не перезагружай, проверь ip route/ip rule,
   верни Table = off на awg1, удали конфликтующие правила.
-- При падении панели: journalctl -u awg-web, py_compile app.py,
-  проверь права на server.key и web.pass, затем restart.
+- При падении панели: journalctl -u awg-web, python3 -m compileall -q
+  /home/<user>/awg-migration/web, проверь права на server.key и web.pass,
+  затем restart.
 - При отсутствии handshake awg1: проверь Endpoint, ключи, обфускацию,
   UDP до провайдера, статус провайдера.
 
@@ -214,10 +240,12 @@ split-routing по России и собственной веб-панелью 
   https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone
   инкрементально (diff: add new / del gone, без полной перестройки).
 
-9.2. Панель (Flask, один файл app.py)
-Конфиг:
-- CONFIG_DIR=/etc/amnezia/amneziawg, AWG_CONF=awg0.conf,
-  AWG1_CONF=awg1.conf, CLIENTS_DIR=clients.
+9.2. Панель (Flask, пакет awgweb)
+Структура: panel/app.py — точка входа (app:app), panel/awgweb/ — пакет
+(core/config.py, core/logging.py, services/*, web/*, templates/*).
+Конфиг (типизированный PanelConfig в panel/awgweb/core/config.py):
+- config_dir=/etc/amnezia/amneziawg, awg_conf=awg0.conf,
+  awg1_conf=awg1.conf, clients_dir=clients.
 - WEB_PORT=51821, WEB_USER, WEB_PASSWORD или WEB_PASSWORD_FILE,
   WEB_TLS_CERT/KEY, AWG_LISTEN_PORT, EXTERNAL_ENDPOINT, INTERNAL_ENDPOINT.
 - CSRF-токен = HMAC-SHA256(пароль, "awg-web-csrf-v1").
@@ -277,9 +305,9 @@ Endpoint = <external|internal>:51820
 
 9.4. Эксплуатация
 - Бэкап: tar с /etc/amnezia/amneziawg, юнитами, rules.v4, sysctl,
-  скриптами, app.py, web.pass, certs.
-- Обновление панели: бэкап → py_compile → install 600 → restart →
-  проверка active; при падении — откат.
+  скриптами, app.py, awgweb/, web.pass, certs.
+- Обновление панели: pytest + ruff → бэкап → compileall → install 600 →
+  restart → проверка active/401/200; при падении — откат.
 - Диагностика: journalctl -u awg-web/awg-quick@*, /var/log/ru-routes-update.log,
   dkms status, awg show, ip rule, ip route table 100, iptables -t nat -S.
 ````
@@ -290,12 +318,22 @@ Endpoint = <external|internal>:51820
 
 1. Скопируйте блок выше в чат ИИ-агенту, у которого есть SSH-доступ к
    Raspberry Pi (или к репозиторию).
-2. Приложите репозиторий/файлы, если они есть: так ИИ возьмёт `app.py` и
-   юниты как есть, а не будет писать заново.
+2. Приложите репозиторий/файлы, если они есть: так ИИ возьмёт `panel/`,
+   юниты и скрипты как есть, а не будет писать заново.
 3. Ответьте на вопросы из раздела 2 (сеть, конфиг провайдера, пароль).
 4. Попросите ИИ сначала выполнить «Этап 0» и показать план, затем — установку
    по этапам с проверками.
 5. Приёмка — по разделу 6 и `scripts/verify.sh`.
 
 > Если восстанавливаете на **другой** сети, замените IP/шлюз/интерфейс
-> и константы `app.py` (`RU_GATEWAY`, `next_ip`, `IFACE_SERVICES` и т.д.).
+> и значения `PanelConfig` в `panel/awgweb/core/config.py` (`ru_gateway`,
+> `subnet_prefix`, `iface_services` и т.д.).
+
+---
+
+## См. также
+
+- [README.md](../README.md) — обзор проекта и быстрый старт.
+- [INSTALL.md](INSTALL.md) — ручная установка с нуля.
+- [OPERATIONS.md](OPERATIONS.md) — эксплуатация и диагностика.
+- [docs/README.md](README.md) — навигация по документации.
