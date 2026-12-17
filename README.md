@@ -1,5 +1,7 @@
 # AWG Router
 
+**Русский** | [English](README.en.md)
+
 Домашний VPN-роутер на **Raspberry Pi 4 / Debian 13 (trixie)** с
 **AmneziaWG** и веб-панелью управления: клиенты подключаются к `awg0`,
 выходят в интернет через upstream-туннель `awg1`, а трафик к российским
@@ -9,6 +11,7 @@
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![Flask](https://img.shields.io/badge/Flask-3.x-green)
 ![Tests](https://img.shields.io/badge/tests-57%20passed-brightgreen)
+![License](https://img.shields.io/github/license/TrueTovenares/VPn)
 
 ## Содержание
 
@@ -26,6 +29,7 @@
 - [Обновление панели](#обновление-панели)
 - [Безопасность](#безопасность)
 - [Документация](#документация)
+- [Лицензия](#лицензия)
 - [Проверено на](#проверено-на)
 - [Участие ИИ](#участие-ии)
 
@@ -147,7 +151,9 @@ upstream-конфиг.
 
 ```text
 .
-├── README.md                     # обзор проекта
+├── README.md                     # обзор проекта (русский)
+├── README.en.md                  # overview and quick start (English)
+├── LICENSE                       # лицензия MIT
 ├── AI_DISCLOSURE.md              # участие ИИ и проверка на живом роутере
 ├── pyproject.toml                # зависимости, ruff, pytest
 ├── docs/
@@ -298,12 +304,18 @@ ssh user@192.168.89.245 \
 
 | Документ | Содержание |
 |---|---|
+| [README.en.md](README.en.md) | English overview and quick start |
 | [docs/README.md](docs/README.md) | навигация по всей документации и соглашения |
 | [docs/INSTALL.md](docs/INSTALL.md) | ручная установка с нуля: пакеты, интерфейсы, маршрутизация, панель |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | эксплуатация, диагностика, бэкапы, обновление, безопасность |
 | [docs/AI_PROMPT.md](docs/AI_PROMPT.md) | готовый промт для воссоздания проекта ИИ-агентом |
 | [docs/AUDIT-2026-12-16.md](docs/AUDIT-2026-12-16.md) | исторический отчёт аудита и статус выполненных работ |
 | [AI_DISCLOSURE.md](AI_DISCLOSURE.md) | происхождение решений, участие ИИ и проверка |
+
+## Лицензия
+
+Проект распространяется под лицензией [MIT](LICENSE). Вы можете использовать,
+изменять и распространять код с сохранением copyright и текста лицензии.
 
 ## Проверено на
 

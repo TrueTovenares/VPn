@@ -32,8 +32,9 @@
   `PanelConfig`, логирование через `logging`, HTML-шаблоны;
 - тесты и инструменты качества: `pyproject.toml`, `tests/` (57 pytest-тестов),
   `ruff check`;
-- документация: `README.md`, `docs/README.md`, `docs/INSTALL.md`,
-  `docs/OPERATIONS.md`, `docs/AI_PROMPT.md`, `docs/AUDIT-2026-12-16.md`;
+- документация: `README.md`, `README.en.md`, `docs/README.md`,
+  `docs/INSTALL.md`, `docs/OPERATIONS.md`, `docs/AI_PROMPT.md`,
+  `docs/AUDIT-2026-12-16.md`;
 - systemd-юниты и скрипты: `awg-web.service`, `awg-rules.service`,
   `update-ru-routes.sh`, `deploy-panel.sh`, `verify.sh`,
   `amneziawg-ensure-module`;
