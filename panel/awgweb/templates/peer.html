@@ -1,0 +1,194 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Пир {{ name }} — AWG Router</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--text:#111827;--muted:#6b7280;--border:#e5e7eb;--chip:#f3f4f6;--accent:#2563eb;--accent2:#f59e0b;--ok:#16a34a;--warn:#d97706;--err:#dc2626}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--text:#e5e7eb;--muted:#9ca3af;--border:#2a2f3a;--chip:#20242d;--accent:#60a5fa;--accent2:#fbbf24;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}}
+*{box-sizing:border-box}
+body{font-family:-apple-system,system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:24px 16px;line-height:1.45}
+.wrap{max-width:980px;margin:0 auto}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+h1{font-size:1.5rem;margin:0 0 4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+h2{font-size:1rem;margin:0 0 12px}
+.topbar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px}
+.topbar .links{display:flex;gap:8px;flex-wrap:wrap}
+.head{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;margin-bottom:16px}
+.sub{color:var(--muted);font-size:13px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px;margin:0 0 16px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
+.tile{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
+.tile-label{color:var(--muted);font-size:12px;margin-bottom:4px}
+.tile-value{font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:0 16px}
+code{background:var(--chip);padding:1px 5px;border-radius:4px;font-size:12.5px;word-break:break-all}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#9ca3af}
+.dot.on{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--err)}
+.hs-ok{color:var(--ok);font-weight:600}.hs-warn{color:var(--warn);font-weight:600}.hs-err{color:var(--err);font-weight:600}.hs-none{color:var(--muted)}
+.badge{display:inline-flex;align-items:center;padding:5px 12px;border-radius:999px;background:var(--chip);font-size:12px;white-space:nowrap}
+table.kv{width:100%;border-collapse:collapse}
+table.kv th,table.kv td{border-bottom:1px solid var(--border);padding:7px 4px;font-size:13.5px;text-align:left;vertical-align:top}
+table.kv tr:last-child th,table.kv tr:last-child td{border-bottom:0}
+table.kv th{color:var(--muted);font-weight:500;width:150px}
+table.files{width:100%;border-collapse:collapse}
+table.files th,table.files td{border-bottom:1px solid var(--border);padding:8px 6px;font-size:13px;text-align:left}
+table.files th{color:var(--muted);font-weight:500}
+table.files tr:last-child td{border-bottom:0}
+tr.active td{background:var(--chip);font-weight:600}
+.btn{display:inline-block;padding:7px 12px;background:var(--accent);color:#fff;text-decoration:none;border-radius:8px;border:none;cursor:pointer;font-size:13px}
+.btn:hover{filter:brightness(.93);text-decoration:none}
+.btn-sm{padding:5px 10px;font-size:12px}
+.btn-ghost{background:var(--chip);color:var(--text)}
+.btn-danger{background:var(--err)}
+.btn-active{box-shadow:inset 0 0 0 2px rgba(255,255,255,.55)}
+.periods{display:flex;gap:6px;flex-wrap:wrap}
+.card-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.card-head h2{margin:0}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--muted);margin-top:8px;flex-wrap:wrap}
+.legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:5px;border-radius:2px}
+.note{color:var(--muted);font-size:12.5px}
+input[type=text]{padding:6px 10px;border:1px solid var(--border);border-radius:8px;font-size:13px;width:150px;background:var(--card);color:var(--text)}
+form.inline{display:inline-flex;gap:8px;align-items:center;margin:0 10px 0 0}
+.configs{display:grid;grid-template-columns:1fr auto;gap:18px;align-items:start}
+@media (max-width:640px){.configs{grid-template-columns:1fr}}
+.file-row{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
+.file-row:last-child{border-bottom:0}
+.file-actions{display:flex;gap:8px}
+.qr{width:170px;height:170px;image-rendering:pixelated;background:#fff;padding:8px;border-radius:12px;border:1px solid var(--border)}
+</style></head><body>
+<div class="wrap">
+<div class="topbar">
+<a href="/">← Все клиенты</a>
+<div class="links">
+<a class="btn btn-sm btn-ghost" href="/qr/{{ name|urlencode }}">QR-коды</a>
+<a class="btn btn-sm btn-ghost" href="/config/{{ name|urlencode }}">Скачать .zip</a>
+</div>
+</div>
+
+<div class="head">
+<div>
+<h1><span class="dot {{ dot_cls }}"></span>{{ name }}</h1>
+<div class="sub"><code>{{ ip }}</code> · endpoint <code data-p="endpoint">{{ endpoint }}</code> · MAC <code data-p="mac">{{ mac }}</code></div>
+</div>
+<span class="badge"><span class="{{ hs_cls }}" data-p="hs">{{ handshake }}</span></span>
+</div>
+
+<div class="tiles">
+<div class="tile"><div class="tile-label">Получено ↓</div><div class="tile-value" data-p="rx">{{ rx }}</div></div>
+<div class="tile"><div class="tile-label">Отправлено ↑</div><div class="tile-value" data-p="tx">{{ tx }}</div></div>
+<div class="tile"><div class="tile-label">Скорость ↓</div><div class="tile-value">{{ rate_rx }}</div></div>
+<div class="tile"><div class="tile-label">Скорость ↑</div><div class="tile-value">{{ rate_tx }}</div></div>
+</div>
+
+<div class="card">
+<div class="card-head">
+<h2>История скорости</h2>
+<div class="periods">
+{% for p in periods %}
+<a class="btn btn-sm {{ 'btn-active' if p.active else 'btn-ghost' }}" href="/peer/{{ name|urlencode }}?period={{ p.key }}">{{ p.label }}</a>
+{% endfor %}
+</div>
+</div>
+{% if graph %}
+<svg viewBox="0 0 {{ graph.width }} {{ graph.height }}" style="width:100%;height:auto;display:block">
+{% for y in graph.yticks %}<line x1="{{ graph.left }}" y1="{{ y.y }}" x2="{{ graph.right }}" y2="{{ y.y }}" stroke="currentColor" opacity="0.12" stroke-width="1"/><text x="{{ graph.left - 6 }}" y="{{ y.y + 3 }}" text-anchor="end" font-size="10" fill="currentColor" opacity="0.55">{{ y.label }}</text>{% endfor %}
+{% for x in graph.xticks %}<line x1="{{ x.x }}" y1="{{ graph.top }}" x2="{{ x.x }}" y2="{{ graph.bottom }}" stroke="currentColor" opacity="0.07" stroke-width="1"/><text x="{{ x.x }}" y="{{ graph.bottom + 15 }}" text-anchor="{{ x.anchor }}" font-size="10" fill="currentColor" opacity="0.55">{{ x.label }}</text>{% endfor %}
+<polygon points="{{ graph.rx_area }}" fill="var(--accent)" opacity="0.10"/>
+<polygon points="{{ graph.tx_area }}" fill="var(--accent2)" opacity="0.10"/>
+<polyline fill="none" stroke="var(--accent)" stroke-width="1.6" points="{{ graph.rx }}"/>
+<polyline fill="none" stroke="var(--accent2)" stroke-width="1.6" points="{{ graph.tx }}"/>
+</svg>
+<div class="legend"><span><i style="background:var(--accent)"></i>принято</span><span><i style="background:var(--accent2)"></i>отправлено</span><span>пик {{ graph.max }}</span><span>средний ↓ {{ avg_rx }} / ↑ {{ avg_tx }}</span></div>
+<div class="note">{{ period_label }}: {{ graph.from }} — {{ graph.to }}</div>
+{% else %}
+<div class="note">За период «{{ period_label }}» данных нет: выборки идут раз в ~2 минуты. Выберите период побольше или подождите.</div>
+{% endif %}
+</div>
+
+<div class="grid">
+<div class="card">
+<h2>За период</h2>
+<div style="overflow-x:auto">
+<table class="files">
+<tr><th>Период</th><th>Получено ↓</th><th>Отправлено ↑</th><th>Интервал</th></tr>
+{% for row in periods %}
+<tr class="{{ 'active' if row.active else '' }}"><td><a href="/peer/{{ name|urlencode }}?period={{ row.key }}">{{ row.label }}</a></td><td>{{ row.rx }}</td><td>{{ row.tx }}</td><td>{{ row.span }}</td></tr>
+{% endfor %}
+</table>
+</div>
+</div>
+<div class="card">
+<h2>Параметры</h2>
+<table class="kv">
+<tr><th>Публичный ключ</th><td><code>{{ public_key }}</code></td></tr>
+<tr><th>AllowedIPs</th><td><code>{{ allowed }}</code></td></tr>
+<tr><th>PresharedKey</th><td>{{ psk }}</td></tr>
+<tr><th>Keepalive</th><td>{{ keepalive }}</td></tr>
+<tr><th>Первая выборка</th><td>{{ first_seen }}</td></tr>
+<tr><th>Выборок в базе</th><td>{{ samples }}</td></tr>
+<tr><th>Размер базы</th><td>{{ db_size }}</td></tr>
+</table>
+</div>
+</div>
+
+<div class="card">
+<h2>Конфиги клиента</h2>
+{% if files %}
+<div class="configs">
+<div>
+{% for f in files %}
+<div class="file-row">
+<div><b>{{ f.label }}</b> <code>{{ f.name }}</code><div class="note">{{ f.size }} Б · {{ f.mtime }}</div></div>
+<div class="file-actions">
+<a class="btn btn-sm btn-ghost" href="/qr/{{ name|urlencode }}/{{ f.kind }}">QR</a>
+<a class="btn btn-sm" href="/config/{{ name|urlencode }}/{{ f.kind }}">Скачать</a>
+</div>
+</div>
+{% endfor %}
+</div>
+<div>
+<img class="qr" src="/qr/{{ name|urlencode }}/external" alt="QR внешнего конфига">
+<div class="note" style="text-align:center;margin-top:6px">QR внешнего конфига</div>
+</div>
+</div>
+{% else %}
+<div class="note">Файлы конфигов не найдены в {{ clients_dir }}.</div>
+{% endif %}
+</div>
+
+<div class="card">
+<h2>Действия</h2>
+<form method="post" action="/rename/{{ name|urlencode }}" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="text" name="name" value="{{ name }}" maxlength="32" required title="Буквы, цифры, _ и -, до 32 символов">
+<button type="submit" class="btn btn-sm">Переименовать</button>
+</form>
+<form method="post" action="/delete/{{ name|urlencode }}" class="inline"
+      onsubmit="return confirm('Удалить пира {{ name }}?')">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="btn btn-sm btn-danger">Удалить пира</button>
+</form>
+</div>
+
+<script>
+const PK = {{ public_key|tojson }};
+async function refreshPeer(){
+  try{
+    const r = await fetch('/api/peers', {cache:'no-store'});
+    if(!r.ok) return;
+    const d = await r.json();
+    const v = d[PK];
+    if(!v) return;
+    const set = (f, val) => { document.querySelectorAll('[data-p="'+f+'"]').forEach(el => el.textContent = val); };
+    set('endpoint', v.endpoint); set('mac', v.mac); set('rx', v.rx); set('tx', v.tx);
+    set('hs', v.handshake);
+    document.querySelectorAll('[data-p="hs"]').forEach(el => el.className = v.hs_cls || '');
+    const dot = document.querySelector('.head .dot');
+    if(dot) dot.className = 'dot' + (v.dot_cls ? ' ' + v.dot_cls : '');
+  }catch(e){}
+}
+setInterval(refreshPeer, 10000);
+</script>
+</div>
+</body></html>

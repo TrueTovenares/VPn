@@ -53,7 +53,7 @@
 
 | Компонент | Путь в этой инсталляции | Назначение |
 |---|---|---|
-| Веб-панель | `/home/pavelilyushin/awg-migration/web/app.py` | Flask-приложение: клиенты, QR, конфиги, статус, upstream |
+| Веб-панель | `/home/pavelilyushin/awg-migration/web/` (`app.py` + пакет `awgweb/`) | Flask-приложение: клиенты, QR, конфиги, статус, upstream |
 | Юнит панели | `/etc/systemd/system/awg-web.service` | gunicorn, HTTPS `:51821`, Basic Auth |
 | Серверный интерфейс | `/etc/amnezia/amneziawg/awg0.conf` | `10.8.0.1/24`, UDP `51820` |
 | Upstream-интерфейс | `/etc/amnezia/amneziawg/awg1.conf` | `10.71.107.82/32`, `Table = off` |
@@ -89,7 +89,7 @@
 | Часовой пояс | `Europe/Samara` (+04) |
 
 > Значения — пример. Для другой сети замените IP, шлюз, интерфейс и подсеть
-> в конфигах и в константах `app.py` (см. `docs/INSTALL.md`, раздел 8).
+> в конфигах и в `panel/awgweb/core/config.py` (см. `docs/INSTALL.md`, раздел 8).
 
 ---
 
@@ -104,8 +104,15 @@
 │   ├── OPERATIONS.md             # эксплуатация, диагностика, бэкапы
 │   └── AI_PROMPT.md              # промт для ИИ, чтобы воссоздать проект
 ├── panel/
-│   ├── app.py                    # исходник панели (эталон)
+│   ├── app.py                    # точка входа gunicorn (app:app)
+│   ├── awgweb/
+│   │   ├── core/                 # конфигурация и логирование
+│   │   ├── services/             # пиры, SQLite-статистика, логи, система, upstream
+│   │   ├── web/                  # Flask-приложение, auth/CSRF, маршруты
+│   │   └── templates/            # HTML-шаблоны
 │   └── web.pass.example          # пример файла пароля
+├── tests/                        # pytest: unit + HTTP-тесты
+├── pyproject.toml                # ruff, pytest, зависимости
 ├── systemd/
 │   ├── awg-web.service           # юнит панели (gunicorn)
 │   ├── awg-rules.service         # policy-rules + маршруты
@@ -128,14 +135,29 @@
 ## Быстрый старт
 
 1. Прочитайте `docs/INSTALL.md` и выполните шаги 1–10 на чистой системе.
-2. Скопируйте `panel/app.py` и юнит, задайте пароль и сертификат.
+2. Скопируйте каталог `panel/` (вместе с пакетом `awgweb/`) и юнит, задайте пароль и сертификат.
 3. Проверьте здоровье: `sudo bash scripts/verify.sh`.
 4. Создайте первого клиента в панели, скачайте QR или ZIP с двумя конфигами.
 
 Обновление панели после правок:
 
 ```bash
-sudo bash scripts/deploy-panel.sh panel/app.py
+sudo bash scripts/deploy-panel.sh panel
+```
+
+С Mac удобно скопировать каталог целиком и запустить деплой на роутере:
+
+```bash
+scp -r panel scripts/deploy-panel.sh pavelilyushin@192.168.89.245:/tmp/
+ssh pavelilyushin@192.168.89.245 'echo <пароль_sudo> | sudo -S -p "" bash /tmp/deploy-panel.sh /tmp/panel'
+```
+
+### Разработка и проверки
+
+```bash
+python3 -m pip install -e '.[dev]'   # или pytest / ruff в отдельном venv
+pytest
+ruff check panel tests
 ```
 
 ---

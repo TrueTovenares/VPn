@@ -1,0 +1,29 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<title>AWG Router — Upstream</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#222}
+h1{font-size:1.6rem}
+textarea{width:100%;min-height:480px;font-family:ui-monospace,monospace;font-size:13px;padding:10px;border:1px solid #ccc;border-radius:8px;box-sizing:border-box}
+button{padding:10px 18px;background:#2563eb;color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:15px}
+button:hover{background:#1d4ed8}
+.msg{padding:10px 14px;border-radius:8px;margin:10px 0}
+.msg.ok{background:#dcfce7;color:#166534;border:1px solid #86efac}
+.msg.err{background:#fee2e2;color:#991b1b;border:1px solid #fca5a5}
+.note{background:#fef9c3;border:1px solid #fde047;padding:10px 14px;border-radius:8px;color:#713f12;font-size:14px;line-height:1.45}
+a{color:#2563eb}
+</style></head><body>
+<p><a href="/">← назад к клиентам</a></p>
+<h1>Upstream (awg1.conf)</h1>
+<div class="note">
+  <b>Внимание:</b> вставляй <b>полный</b> конфиг от VPN-провайдера (секции <code>[Interface]</code> и <code>[Peer]</code>).
+  После сохранения сервис <code>awg-quick@awg1</code> перезапустится. Если handshake не появится за 25 сек — конфиг откатится к бэкапу.
+  <br>Строка <code>Table = off</code> добавляется автоматически (защита от поломки RPi).
+</div>
+{% if msg %}<div class="msg {{ 'ok' if ok else 'err' }}">{{ msg }}</div>{% endif %}
+<form method="post" action="/upstream">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <p><textarea name="config" spellcheck="false">{{ current }}</textarea></p>
+  <button type="submit">Сохранить и перезапустить awg1</button>
+</form>
+{% if backup_path %}<p>Бэкап: <code>{{ backup_path }}</code></p>{% endif %}
+</body></html>

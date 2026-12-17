@@ -293,7 +293,7 @@ curl -sk -D - -o /dev/null https://192.168.89.245:51821/favicon.ico \
 панель:
 
 ```bash
-sudo bash scripts/deploy-panel.sh panel/app.py
+sudo bash scripts/deploy-panel.sh panel
 ```
 
 ### 4.14. Пропал DNS или у клиентов «нет интернета» при живом RU
@@ -391,22 +391,26 @@ sudo systemctl restart awg-quick@awg1 awg-quick@awg0 awg-rules.service awg-web.s
 
 ```bash
 # локально: проверка синтаксиса и деплой
-sudo bash scripts/deploy-panel.sh panel/app.py
+sudo bash scripts/deploy-panel.sh panel
 ```
 
 Скрипт:
 
-1. делает бэкап текущего `app.py` → `app.py.bak.<timestamp>`;
-2. проверяет новый файл через `python3 -m py_compile`;
-3. устанавливает с правами `600` и владельцем `pavelilyushin`;
+1. делает бэкап текущего `app.py` и пакета `awgweb/` → `*.bak.<timestamp>`;
+2. проверяет синтаксис `app.py` и всех модулей `awgweb/`;
+3. устанавливает `app.py` с правами `600` и владельцем `pavelilyushin`,
+   копирует пакет `awgweb/` (включая шаблоны);
 4. перезапускает `awg-web.service` и проверяет `401` без пароля и `200`
    с паролем; при неудаче откатывает бэкап.
+
+Перед деплоем локально: `pytest && ruff check panel tests`.
 
 Ручной откат:
 
 ```bash
-sudo cp -a /home/pavelilyushin/awg-migration/web/app.py.bak.<timestamp> \
-          /home/pavelilyushin/awg-migration/web/app.py
+cd /home/pavelilyushin/awg-migration/web
+sudo cp -a app.py.bak.<timestamp> app.py
+sudo rm -rf awgweb && sudo cp -a awgweb.bak.<timestamp> awgweb
 sudo systemctl restart awg-web.service
 ```
 

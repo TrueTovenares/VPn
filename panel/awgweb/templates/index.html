@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>AWG Router</title>
+<style>
+body{font-family:-apple-system,sans-serif;max-width:1000px;margin:20px auto;padding:0 15px}
+h1{border-bottom:2px solid #333;padding-bottom:5px}
+table{width:100%;border-collapse:collapse;margin:20px 0}
+.table-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.table-scroll table{margin:0}
+th,td{border:1px solid #ccc;padding:8px;text-align:left;font-size:14px}
+th{background:#f0f0f0}
+.btn{display:inline-block;padding:8px 14px;background:#007bff;color:white;text-decoration:none;border-radius:4px;border:none;cursor:pointer;font-size:14px}
+.btn:hover{background:#0056b3}.btn-danger{background:#dc3545}.btn-danger:hover{background:#a71d2a}
+.btn-sm{padding:4px 10px;font-size:12px}
+.info{background:#e7f3ff;padding:12px;border-left:4px solid #007bff;margin:15px 0;font-size:14px}
+.info code{background:rgba(0,0,0,0.05);padding:2px 5px;border-radius:3px}
+.cards{display:flex;gap:14px;flex-wrap:wrap;margin:10px 0 20px}
+.card{flex:1 1 320px;border:1px solid #ccc;border-radius:8px;padding:12px 14px;background:#fafafa}
+.card-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+.card-name{font-size:16px}
+table.kv{width:100%;border:0;margin:0 0 8px}
+table.kv th,table.kv td{border:0;padding:3px 0;font-size:13px;vertical-align:top}
+table.kv th{background:none;color:#666;font-weight:500;width:105px;text-align:left}
+.badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}
+.badge.ok{background:#dcfce7;color:#166534}
+.badge.err{background:#fee2e2;color:#991b1b}
+.badge.warn{background:#fef9c3;color:#713f12}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#bbb;margin-right:6px;vertical-align:middle}
+.dot.on{background:#22c55e}
+.dot.warn{background:#f59e0b}
+.dot.err{background:#dc2626}
+.hs-ok{color:#15803d;font-weight:600}
+.hs-warn{color:#b45309;font-weight:600}
+.hs-err{color:#dc2626;font-weight:600}
+.hs-none{color:#999}
+.card.stale-warn{border-color:#f59e0b;background:#fffdf5}
+.card.stale-err{border-color:#dc2626;background:#fff5f5}
+td code{background:rgba(0,0,0,0.05);padding:1px 4px;border-radius:3px;font-size:12px}
+.btn-ghost{background:#e9ecef;color:#333;padding:2px 7px;font-size:12px}
+.btn-ghost:hover{background:#d3d8dd}
+.rename-form{display:none;gap:4px;align-items:center;margin:0}
+.rename-form input{width:120px;padding:2px 5px;font-size:13px;border:1px solid #bbb;border-radius:4px}
+.msgbar{padding:10px 14px;border-radius:8px;margin:10px 0;font-size:14px}
+.msgbar.ok{background:#dcfce7;color:#166534;border:1px solid #86efac}
+.msgbar.err{background:#fee2e2;color:#991b1b;border:1px solid #fca5a5}
+.log{background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;padding:8px 10px;font-size:11.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word;margin:0;max-height:220px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.peer-link{color:#2563eb;text-decoration:none;font-weight:600}
+.peer-link:hover{text-decoration:underline}
+.periods{display:flex;gap:6px;flex-wrap:wrap}
+.btn-active{box-shadow:inset 0 0 0 2px rgba(255,255,255,.55)}
+.legend{display:flex;gap:14px;font-size:12px;color:#555;margin-top:8px;flex-wrap:wrap}
+.legend span{cursor:default}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;vertical-align:middle;margin-right:5px}
+.note{color:#666;font-size:12.5px}
+.traffic-tip{position:absolute;pointer-events:none;background:rgba(17,24,39,.92);color:#fff;padding:6px 9px;border-radius:6px;font-size:12px;line-height:1.45;white-space:nowrap;transform:translate(-50%,-110%);z-index:2}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px;z-index:10}
+.modal[hidden]{display:none}
+.modal-card{background:#fff;color:#111;border-radius:12px;padding:16px 18px;max-width:440px;width:100%;box-shadow:0 10px 40px rgba(0,0,0,.3)}
+.modal-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;font-size:16px}
+</style></head><body>
+<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+<h1 style="flex:1;margin:0 0 5px">AWG Router — Управление клиентами</h1>
+<form method="post" action="/reboot" style="margin:0"
+      onsubmit="return confirm('Перезагрузить Raspberry Pi? VPN будет недоступен 1–2 минуты.')">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="btn btn-danger">⟳ Перезагрузить RPi</button>
+</form>
+</div>
+<p style="margin:10px 0 15px"><a href="/upstream" style="color:#2563eb">⚙️ Настройки upstream (awg1.conf)</a></p>
+{% if msg %}<div class="msgbar {{ 'ok' if ok else 'err' }}">{{ msg }}</div>{% endif %}
+<h2 style="font-size:1.15rem;margin:20px 0 6px">Интерфейсы</h2>
+<div class="cards">
+{% for i in ifaces %}
+<div class="card {{ i.hs_card_cls }}" id="if-{{ i.name }}">
+<div class="card-top"><b class="card-name">{{ i.name }}</b><span class="badge {{ i.cls }}" data-f="state">{{ i.state_ru }}</span></div>
+<table class="kv">
+<tr><th>Порт</th><td data-f="port">{{ i.port }}</td></tr>
+<tr><th>Пиры</th><td data-f="peers">{{ i.peers }} (активных {{ i.peers_active }})</td></tr>
+<tr><th>Последний handshake</th><td><span class="{{ i.hs_cls }}" data-f="hs" title="зелёный — есть живой пир, оранжевый — был недавно, красный — нет связи больше суток">{{ i.handshake }}</span></td></tr>
+<tr><th>Трафик</th><td><span data-f="rx">{{ i.rx }}</span> ↓ / <span data-f="tx">{{ i.tx }}</span> ↑</td></tr>
+<tr><th>Uptime</th><td data-f="uptime">{{ i.uptime }}</td></tr>
+</table>
+<form method="post" action="/restart/{{ i.name }}" style="margin:0"
+      onsubmit="return confirm('Перезапустить {{ i.name }}? Соединения через этот интерфейс кратковременно прервутся.')">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="btn btn-sm btn-danger">↻ Перезапустить {{ i.name }}</button>
+</form>
+</div>
+{% endfor %}
+<div class="card" id="ru-card">
+<div class="card-top"><b class="card-name">RU-маршруты</b><span class="badge {{ ru.badge_cls }}" data-f="ru-badge">{{ ru.badge_text }}</span></div>
+<table class="kv">
+<tr><th>Сетей</th><td data-f="ru-count">{{ ru.count }}</td></tr>
+<tr><th>Список от</th><td data-f="ru-updated">{{ ru.updated }}</td></tr>
+<tr><th>Лог</th><td data-f="ru-log" style="font-size:12px;color:#555">{{ ru.last_log }}</td></tr>
+</table>
+<form method="post" action="/update-ru" style="margin:0"
+      onsubmit="return confirm('Обновить таблицу российских адресов? Маршруты будут перестроены, это может занять до минуты.')">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="btn btn-sm">↻ Обновить RU-маршруты</button>
+</form>
+</div>
+</div>
+<h2 style="font-size:1.15rem;margin:20px 0 6px">История скорости</h2>
+<div class="card" id="traffic-card">
+<div class="card-top" style="margin-bottom:8px">
+<div class="periods" id="traffic-periods">
+{% for p in tperiods %}
+<a class="btn btn-sm {{ 'btn-active' if p[0]=='1h' else 'btn-ghost' }}" data-period="{{ p[0] }}" href="#" onclick="setTrafficPeriod('{{ p[0] }}');return false">{{ p[1] }}</a>
+{% endfor %}
+</div>
+<span class="note" id="traffic-summary"></span>
+</div>
+<div id="traffic-chart" style="position:relative"><div class="note">Загрузка…</div></div>
+<div class="legend" id="traffic-legend"></div>
+</div>
+<div id="traffic-modal" class="modal" hidden>
+<div class="modal-card">
+<div class="modal-head"><b id="tm-name"></b><button type="button" class="btn btn-sm btn-ghost" onclick="closeTrafficCard()">✕</button></div>
+<div id="tm-point" class="note" style="margin-bottom:8px"></div>
+<div id="tm-live" style="font-size:13px;line-height:1.6">Загрузка…</div>
+<div style="margin-top:12px"><a id="tm-link" class="btn btn-sm" href="#">Открыть карточку пира</a></div>
+</div>
+</div>
+<h2 style="font-size:1.15rem;margin:20px 0 6px">Журнал и проблемы</h2>
+<div class="card" id="logs-card">
+<div class="card-top"><b class="card-name">Сервер</b><span class="badge {{ logs.badge_cls }}" data-f="logs-badge">{{ logs.badge_text }}</span></div>
+<div style="font-size:13px;margin:2px 0 8px">Сбойные юниты: <b data-f="logs-failed">{{ logs.failed_text }}</b></div>
+{% for t in logs.tails %}
+<div style="font-size:13px;color:#666;margin:8px 0 3px">{{ t.label }}</div>
+<pre class="log">{{ t.text }}</pre>
+{% endfor %}
+</div>
+<div class="info">
+<b>External endpoint:</b> <code>{{ ext }}:{{ port }}</code><br>
+<b>Internal endpoint:</b> <code>{{ loc }}:{{ port }}</code><br>
+<b>Peers:</b> {{ peers|length }}
+</div>
+<form method="post" action="/create"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="btn">+ Создать клиента</button></form>
+<div class="table-scroll">
+<table>
+<tr><th>#</th><th>Имя</th><th>IP</th><th>Endpoint</th><th>MAC</th><th>Handshake</th><th>Трафик</th><th>QR</th><th>Конфиги</th><th></th></tr>
+{% for p in peers %}
+<tr data-pk="{{ p.public_key }}">
+<td>{{ loop.index }}</td>
+<td style="white-space:nowrap">{% if p.name %}<a class="peer-link" data-p="name" href="/peer/{{ p.name|urlencode }}" title="Подробная статистика по пиру">{{ p.display }}</a>{% else %}<span data-p="name">{{ p.display }}</span>{% endif %}{% if p.name %} <button type="button" class="btn btn-sm btn-ghost" title="Переименовать" onclick="showRename(this)">✎</button>
+<form method="post" action="/rename/{{ p.name|urlencode }}" class="rename-form">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input name="name" value="{{ p.name }}" maxlength="32" required title="Буквы, цифры, _ и -, до 32 символов">
+<button type="submit" class="btn btn-sm" title="Сохранить">✓</button>
+</form>{% endif %}</td>
+<td>{{ p.ip }}</td>
+<td><code data-p="endpoint">{{ p.endpoint }}</code></td>
+<td><code data-p="mac" title="MAC из ARP-таблицы (только для клиентов локальной сети)">{{ p.mac }}</code></td>
+<td style="white-space:nowrap"><span class="dot {{ p.dot_cls }}" data-p="dot"></span><span class="{{ p.hs_cls }}" data-p="hs" title="зелёный — на связи, оранжевый — был недавно, красный — нет связи больше суток">{{ p.handshake }}</span></td>
+<td style="white-space:nowrap"><span data-p="rx">{{ p.rx }}</span> ↓ / <span data-p="tx">{{ p.tx }}</span> ↑</td>
+{% if p.has_client %}
+<td><a href="/qr/{{ p.name|urlencode }}" class="btn btn-sm">QR</a></td>
+<td><a href="/config/{{ p.name|urlencode }}" class="btn btn-sm">.conf ×2</a></td>
+{% else %}
+<td colspan="2" style="color:#888">— нет файлов конфига —</td>
+{% endif %}
+<td>{% if p.name %}<form method="post" action="/delete/{{ p.name|urlencode }}" style="margin:0"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="btn btn-sm btn-danger" onclick="return confirm('Удалить пира {{ p.name }}?')">×</button></form>{% else %}—{% endif %}</td>
+</tr>
+{% endfor %}
+</table>
+</div>
+<script>
+function showRename(btn){
+  const form = btn.nextElementSibling;
+  if(!form) return;
+  form.style.display = 'inline-flex';
+  btn.style.display = 'none';
+  const inp = form.querySelector('input[name="name"]');
+  if(inp){ inp.focus(); inp.select(); }
+}
+async function refreshStatus(){
+  try{
+    const r = await fetch('/api/status', {cache:'no-store'});
+    if(!r.ok) return;
+    const d = await r.json();
+    for(const n in d){
+      const card = document.getElementById('if-'+n);
+      if(!card) continue;
+      const v = d[n];
+      const set = (f, val) => { const el = card.querySelector('[data-f="'+f+'"]'); if(el) el.textContent = val; };
+      const st = card.querySelector('[data-f="state"]');
+      if(st){ st.textContent = v.state_ru; st.className = 'badge ' + v.cls; }
+      set('port', v.port);
+      set('peers', v.peers + ' (активных ' + v.peers_active + ')');
+      const hsEl = card.querySelector('[data-f="hs"]');
+      if(hsEl){ hsEl.textContent = v.handshake; hsEl.className = v.hs_cls || ''; }
+      card.className = 'card' + (v.hs_card_cls ? ' ' + v.hs_card_cls : '');
+      set('rx', v.rx); set('tx', v.tx);
+      set('uptime', v.uptime);
+    }
+  }catch(e){}
+}
+async function refreshPeers(){
+  try{
+    const r = await fetch('/api/peers', {cache:'no-store'});
+    if(!r.ok) return;
+    const d = await r.json();
+    document.querySelectorAll('tr[data-pk]').forEach(tr => {
+      const v = d[tr.dataset.pk];
+      if(!v) return;
+      const q = f => tr.querySelector('[data-p="'+f+'"]');
+      const ep = q('endpoint'); if(ep) ep.textContent = v.endpoint;
+      const mac = q('mac'); if(mac) mac.textContent = v.mac;
+      const hs = q('hs'); if(hs){ hs.textContent = v.handshake; hs.className = v.hs_cls || ''; }
+      const rx = q('rx'); if(rx) rx.textContent = v.rx;
+      const tx = q('tx'); if(tx) tx.textContent = v.tx;
+      const dot = q('dot'); if(dot) dot.className = 'dot' + (v.dot_cls ? ' ' + v.dot_cls : '');
+    });
+  }catch(e){}
+}
+async function refreshRu(){
+  try{
+    const r = await fetch('/api/ru', {cache:'no-store'});
+    if(!r.ok) return;
+    const v = await r.json();
+    const card = document.getElementById('ru-card');
+    if(!card) return;
+    const set = (f, val) => { const el = card.querySelector('[data-f="'+f+'"]'); if(el) el.textContent = val; };
+    set('ru-count', v.count);
+    set('ru-updated', v.updated);
+    set('ru-log', v.last_log || '—');
+    const b = card.querySelector('[data-f="ru-badge"]');
+    if(b){
+      if(v.running){ b.textContent = 'обновляется…'; b.className = 'badge warn'; }
+      else if(v.ok === false){ b.textContent = 'ошибка'; b.className = 'badge err'; }
+      else { b.textContent = 'актуально'; b.className = 'badge ok'; }
+    }
+  }catch(e){}
+}
+async function refreshLogs(){
+  try{
+    const r = await fetch('/api/logs', {cache:'no-store'});
+    if(!r.ok) return;
+    const v = await r.json();
+    const card = document.getElementById('logs-card');
+    if(!card) return;
+    const set = (f, val) => { const el = card.querySelector('[data-f="'+f+'"]'); if(el) el.textContent = val; };
+    set('logs-failed', v.failed_text);
+    const b = card.querySelector('[data-f="logs-badge"]');
+    if(b){ b.textContent = v.badge_text; b.className = 'badge ' + v.badge_cls; }
+  }catch(e){}
+}
+const TRAFFIC_COLORS = ['#2563eb','#f59e0b','#10b981','#ef4444','#8b5cf6','#06b6d4','#f97316','#84cc16','#ec4899','#14b8a6','#eab308','#6366f1'];
+let trafficPeriod = '1h';
+let trafficData = null;
+let trafficCtx = null;
+
+function trafficFmt(v){
+  if(v >= 1048576) return (v/1048576).toFixed(1)+' MiB/с';
+  if(v >= 1024) return (v/1024).toFixed(1)+' KiB/с';
+  return Math.round(v)+' B/с';
+}
+function trafficTime(ts, span){
+  const d = new Date(ts*1000);
+  const hm = String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
+  if(span >= 86400) return d.getDate()+'.'+String(d.getMonth()+1).padStart(2,'0')+' '+hm;
+  if(span >= 3600) return hm;
+  return hm+':'+String(d.getSeconds()).padStart(2,'0');
+}
+function trafficEsc(s){
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function setTrafficPeriod(p){
+  trafficPeriod = p;
+  document.querySelectorAll('#traffic-periods a').forEach(a => {
+    a.className = 'btn btn-sm ' + (a.dataset.period === p ? 'btn-active' : 'btn-ghost');
+  });
+  loadTraffic();
+}
+async function loadTraffic(){
+  try{
+    const r = await fetch('/api/traffic?period='+trafficPeriod, {cache:'no-store'});
+    if(!r.ok) return;
+    trafficData = await r.json();
+    renderTraffic();
+  }catch(e){}
+}
+function renderTraffic(){
+  const host = document.getElementById('traffic-chart');
+  if(!host) return;
+  const legend = document.getElementById('traffic-legend');
+  const summary = document.getElementById('traffic-summary');
+  const peers = (trafficData && trafficData.peers) || [];
+  if(!peers.length){
+    host.innerHTML = '<div class="note">Нет данных за этот период.</div>';
+    legend.innerHTML = ''; summary.textContent = '';
+    trafficCtx = null;
+    return;
+  }
+  const W=800, H=240, L=78, R=12, T=12, B=28;
+  const pw=W-L-R, ph=H-T-B;
+  const all = peers.flatMap(p => p.points);
+  const t0 = Math.min(...all.map(q => q[0])), t1 = Math.max(...all.map(q => q[0]));
+  const span = Math.max(1, t1-t0);
+  const maxv = Math.max(...all.map(q => q[1])) || 1;
+  const X = t => L + pw*(t-t0)/span;
+  const Y = v => T + ph - ph*(v/maxv);
+  const colors = peers.map((_,i) => TRAFFIC_COLORS[i % TRAFFIC_COLORS.length]);
+  trafficCtx = {W, H, L, T, pw, ph, t0, span, maxv, peers, colors};
+
+  let s = '<svg id="traffic-svg" viewBox="0 0 '+W+' '+H+'" style="width:100%;height:auto;display:block">';
+  for(let i=0;i<=4;i++){
+    const v=maxv*i/4, y=Y(v);
+    s += '<line x1="'+L+'" y1="'+y+'" x2="'+(W-R)+'" y2="'+y+'" stroke="currentColor" opacity="0.12"/>'+
+         '<text x="'+(L-6)+'" y="'+(y+3)+'" text-anchor="end" font-size="10" fill="currentColor" opacity="0.55">'+trafficFmt(v)+'</text>';
+  }
+  for(let i=0;i<=4;i++){
+    const t=t0+span*i/4, x=X(t);
+    s += '<line x1="'+x+'" y1="'+T+'" x2="'+x+'" y2="'+(T+ph)+'" stroke="currentColor" opacity="0.07"/>'+
+         '<text x="'+x+'" y="'+(T+ph+15)+'" text-anchor="'+(i===0?'start':i===4?'end':'middle')+'" font-size="10" fill="currentColor" opacity="0.55">'+trafficTime(t, span)+'</text>';
+  }
+  peers.forEach((p,i) => {
+    const pts = p.points.map(q => X(q[0]).toFixed(1)+','+Y(q[1]).toFixed(1)).join(' ');
+    s += '<polyline class="traffic-line" data-i="'+i+'" fill="none" stroke="'+colors[i]+'" stroke-width="1.6" points="'+pts+'"/>';
+  });
+  s += '<line id="traffic-guide" x1="0" y1="'+T+'" x2="0" y2="'+(T+ph)+'" stroke="currentColor" opacity="0.35" stroke-dasharray="3 3" style="display:none"/>';
+  s += '<g id="traffic-dots"></g></svg>';
+  s += '<div class="traffic-tip" id="traffic-tip" style="display:none"></div>';
+  host.innerHTML = s;
+  summary.textContent = peers.length + ' пиров · пик ' + trafficFmt(maxv);
+
+  const cur = peers.map((p,i) => ({i, name:p.name, v: p.points.length ? p.points[p.points.length-1][1] : 0, color: colors[i]}));
+  cur.sort((a,b) => b.v - a.v);
+  legend.innerHTML = cur.map(c => '<span data-i="'+c.i+'"><i style="background:'+c.color+'"></i>'+trafficEsc(c.name)+' · '+trafficFmt(c.v)+'</span>').join('');
+  legend.querySelectorAll('span').forEach(el => {
+    el.addEventListener('pointerenter', () => trafficHighlight(parseInt(el.dataset.i,10)));
+    el.addEventListener('pointerleave', () => trafficHighlight(-1));
+    el.addEventListener('click', () => openTrafficCard(parseInt(el.dataset.i,10)));
+  });
+
+  const svg = document.getElementById('traffic-svg');
+  svg.addEventListener('pointermove', ev => {
+    const best = trafficNearest(ev);
+    if(!best){ trafficHighlight(-1); return; }
+    trafficHighlight(best.i, best.point);
+  });
+  svg.addEventListener('pointerleave', () => trafficHighlight(-1));
+  svg.addEventListener('click', ev => {
+    const best = trafficNearest(ev);
+    if(best) openTrafficCard(best.i, best.point);
+  });
+}
+function trafficHighlight(idx, point){
+  const svg = document.getElementById('traffic-svg');
+  const c = trafficCtx;
+  if(!svg || !c) return;
+  const tip = document.getElementById('traffic-tip');
+  const guide = document.getElementById('traffic-guide');
+  const dots = document.getElementById('traffic-dots');
+  const lines = svg.querySelectorAll('.traffic-line');
+  if(idx < 0){
+    lines.forEach(l => { l.setAttribute('opacity','1'); l.setAttribute('stroke-width','1.6'); });
+    guide.style.display='none'; tip.style.display='none'; dots.innerHTML='';
+    return;
+  }
+  lines.forEach(l => {
+    const i = parseInt(l.dataset.i,10);
+    l.setAttribute('opacity', i===idx ? '1' : '0.15');
+    l.setAttribute('stroke-width', i===idx ? '3' : '1.6');
+  });
+  if(!point) return;
+  const px = c.L + c.pw*(point[0]-c.t0)/c.span;
+  const py = c.T + c.ph - c.ph*(point[1]/c.maxv);
+  guide.setAttribute('x1',px); guide.setAttribute('y1',c.T);
+  guide.setAttribute('x2',px); guide.setAttribute('y2',c.T+c.ph);
+  guide.style.display='';
+  dots.innerHTML = '<circle cx="'+px+'" cy="'+py+'" r="3.5" fill="'+c.colors[idx]+'" stroke="#fff" stroke-width="1"/>';
+  tip.innerHTML = '<b>'+trafficEsc(c.peers[idx].name)+'</b><br>↓ '+trafficFmt(point[2])+' · ↑ '+trafficFmt(point[3])+
+                  '<br><span style="opacity:.7">'+new Date(point[0]*1000).toLocaleTimeString()+'</span>';
+  tip.style.display='';
+  const rect = svg.getBoundingClientRect();
+  tip.style.left = (px / c.W * rect.width) + 'px';
+  tip.style.top = Math.max(44, py / c.H * rect.height) + 'px';
+}
+function trafficNearest(ev){
+  const c = trafficCtx;
+  const svg = document.getElementById('traffic-svg');
+  if(!c || !svg) return null;
+  const rect = svg.getBoundingClientRect();
+  const x = (ev.clientX - rect.left) / rect.width * c.W;
+  const y = (ev.clientY - rect.top) / rect.height * c.H;
+  if(x < c.L || x > c.W - 12 || y < c.T || y > c.T + c.ph) return null;
+  const t = c.t0 + (x - c.L) / c.pw * c.span;
+  let best = null;
+  c.peers.forEach((p,i) => {
+    let bp = null, bd = Infinity;
+    for(const q of p.points){
+      const d = Math.abs(q[0]-t);
+      if(d < bd){ bd = d; bp = q; }
+    }
+    if(!bp) return;
+    const dist = Math.abs((c.T + c.ph - c.ph*(bp[1]/c.maxv)) - y);
+    if(!best || dist < best.dist) best = {i, point: bp, dist};
+  });
+  if(!best || best.dist > 34) return null;
+  return best;
+}
+async function openTrafficCard(idx, point){
+  const c = trafficCtx;
+  const modal = document.getElementById('traffic-modal');
+  if(!c || !modal) return;
+  const p = c.peers[idx];
+  const pt = point || (p.points.length ? p.points[p.points.length-1] : null);
+  document.getElementById('tm-name').textContent = p.name;
+  document.getElementById('tm-point').innerHTML = pt
+    ? new Date(pt[0]*1000).toLocaleString()+' · ↓ '+trafficFmt(pt[2])+' · ↑ '+trafficFmt(pt[3])
+    : 'Нет данных за выбранный период.';
+  const link = document.getElementById('tm-link');
+  if(p.named){
+    link.href = '/peer/' + encodeURIComponent(p.name);
+    link.style.display = '';
+  }else{
+    link.style.display = 'none';
+  }
+  const live = document.getElementById('tm-live');
+  live.textContent = 'Загрузка…';
+  modal.hidden = false;
+  try{
+    const r = await fetch('/api/peers', {cache:'no-store'});
+    const d = await r.json();
+    const v = d[p.pk];
+    live.innerHTML = v
+      ? 'Endpoint <code>'+trafficEsc(v.endpoint)+'</code><br>Handshake '+trafficEsc(v.handshake)+
+        '<br>Всего ↓ '+trafficEsc(v.rx)+' · ↑ '+trafficEsc(v.tx)
+      : 'Нет живых данных по этому пиру.';
+  }catch(e){
+    live.textContent = 'Нет живых данных по этому пиру.';
+  }
+}
+function closeTrafficCard(){
+  const modal = document.getElementById('traffic-modal');
+  if(modal) modal.hidden = true;
+}
+
+setInterval(refreshStatus, 10000);
+setInterval(refreshPeers, 10000);
+setInterval(refreshRu, 10000);
+setInterval(refreshLogs, 30000);
+const trafficModal = document.getElementById('traffic-modal');
+if(trafficModal){
+  trafficModal.addEventListener('click', ev => { if(ev.target === trafficModal) closeTrafficCard(); });
+}
+document.addEventListener('keydown', ev => { if(ev.key === 'Escape') closeTrafficCard(); });
+loadTraffic();
+setInterval(loadTraffic, 60000);
+</script>
+</body></html>

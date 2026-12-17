@@ -1,0 +1,21 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QR — {{ name }}</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#222}
+h1{font-size:20px;border-bottom:2px solid #333;padding-bottom:6px}
+.qrs{display:flex;gap:20px;flex-wrap:wrap}
+.qr{flex:1 1 320px;border:1px solid #ddd;border-radius:8px;padding:14px;text-align:center;background:#fff}
+.qr h2{font-size:15px;margin:4px 0 10px}
+.qr img{width:100%;max-width:320px;height:auto}
+.note{color:#666;font-size:12px;margin-top:8px}
+.btn{display:inline-block;padding:8px 14px;background:#007bff;color:#fff;text-decoration:none;border-radius:4px;margin:16px 8px 0 0}
+</style></head><body>
+<h1>QR — {{ name }}</h1>
+<div class="qrs">
+<div class="qr"><h2>Внешний</h2><img src="/qr/{{ name|urlencode }}/external" alt="QR внешний"><div class="note">Endpoint — внешний IP</div></div>
+<div class="qr"><h2>Локальный</h2><img src="/qr/{{ name|urlencode }}/local" alt="QR локальный"><div class="note">Endpoint — адрес в локальной сети</div></div>
+</div>
+<p><a class="btn" href="/config/{{ name|urlencode }}">Скачать оба конфига (.zip)</a>
+<a class="btn" style="background:#6c757d" href="/">← Назад</a></p>
+</body></html>

@@ -415,6 +415,11 @@ sudo crontab -e
 ```bash
 sudo install -d -m 0700 -o "$PANEL_USER" -g "$PANEL_USER" "$PANEL_DIR"
 sudo install -m 0600 -o "$PANEL_USER" -g "$PANEL_USER" panel/app.py "$PANEL_DIR/app.py"
+sudo rm -rf "$PANEL_DIR/awgweb"
+sudo cp -a panel/awgweb "$PANEL_DIR/awgweb"
+sudo chown -R "$PANEL_USER:$PANEL_USER" "$PANEL_DIR/awgweb"
+find "$PANEL_DIR/awgweb" -type d -exec chmod 0700 {} +
+find "$PANEL_DIR/awgweb" -type f -exec chmod 0600 {} +
 ```
 
 ### 8.2. Пароль
@@ -487,9 +492,10 @@ sudo ufw allow "$AWG_PORT"/udp
 
 Порт панели не публикуйте в интернет.
 
-### 8.6. Константы `app.py`
+### 8.6. Константы конфигурации
 
-Если ваша сеть отличается от `192.168.89.0/24`, поправьте в `panel/app.py`:
+Если ваша сеть отличается от `192.168.89.0/24`, поправьте в
+`panel/awgweb/core/config.py` (класс `PanelConfig`):
 
 | Константа | Значение по умолчанию | Комментарий |
 |---|---|---|
@@ -582,6 +588,7 @@ sudo tar czf /root/awg-router-backup-$(date +%F).tgz \
   /etc/sysctl.d/99-amneziawg-security.conf \
   /usr/local/bin/update-ru-routes.sh \
   /home/pavelilyushin/awg-migration/web/app.py \
+  /home/pavelilyushin/awg-migration/web/awgweb \
   /home/pavelilyushin/awg-migration/web/web.pass \
   /home/pavelilyushin/awg-migration/web/certs
 ```

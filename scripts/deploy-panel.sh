@@ -1,10 +1,11 @@
 #!/bin/bash
 # Безопасное обновление панели: бэкап -> проверка синтаксиса -> установка -> рестарт.
 # Запускать от root:
-#   sudo bash scripts/deploy-panel.sh panel/app.py
+#   sudo bash scripts/deploy-panel.sh panel
+# В каталоге panel должны лежать app.py и пакет awgweb/.
 set -euo pipefail
 
-SRC="${1:-panel/app.py}"
+SRC="${1:-panel}"
 PANEL_USER="${PANEL_USER:-pavelilyushin}"
 PANEL_DIR="${PANEL_DIR:-/home/pavelilyushin/awg-migration/web}"
 PANEL_PORT="${PANEL_PORT:-51821}"
@@ -15,20 +16,51 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "Ошибка: запускать от root (sudo)" >&2
     exit 1
 fi
-if [ ! -f "$SRC" ]; then
-    echo "Ошибка: нет файла $SRC" >&2
+
+if [ -d "$SRC" ]; then
+    APP_SRC="$SRC/app.py"
+    PKG_SRC="$SRC/awgweb"
+else
+    APP_SRC="$SRC"
+    PKG_SRC="$(dirname "$SRC")/awgweb"
+fi
+
+if [ ! -f "$APP_SRC" ]; then
+    echo "Ошибка: нет файла $APP_SRC" >&2
+    exit 1
+fi
+if [ ! -d "$PKG_SRC" ]; then
+    echo "Ошибка: нет пакета $PKG_SRC (нужен каталог panel целиком)" >&2
     exit 1
 fi
 
-python3 -m py_compile "$SRC"
-echo "syntax OK: $SRC"
+python3 -m py_compile "$APP_SRC"
+TMP_TARGETS="$(mktemp -d)"
+trap 'rm -rf "$TMP_TARGETS"' EXIT
+python3 - "$PKG_SRC" "$TMP_TARGETS" <<'PY'
+import pathlib, py_compile, sys
+src, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+for index, path in enumerate(sorted(src.rglob("*.py"))):
+    py_compile.compile(str(path), cfile=str(out / f"mod{index}.pyc"), doraise=True)
+PY
+echo "syntax OK: $APP_SRC + $PKG_SRC"
 
 if [ -f "$DEST" ]; then
     cp -a "$DEST" "$DEST.bak.$TS"
     echo "backup: $DEST.bak.$TS"
 fi
+if [ -d "$PANEL_DIR/awgweb" ]; then
+    cp -a "$PANEL_DIR/awgweb" "$PANEL_DIR/awgweb.bak.$TS"
+    echo "backup: $PANEL_DIR/awgweb.bak.$TS"
+fi
 
-install -m 0600 -o "$PANEL_USER" -g "$PANEL_USER" "$SRC" "$DEST"
+install -m 0600 -o "$PANEL_USER" -g "$PANEL_USER" "$APP_SRC" "$DEST"
+rm -rf "$PANEL_DIR/awgweb"
+cp -a "$PKG_SRC" "$PANEL_DIR/awgweb"
+find "$PANEL_DIR/awgweb" -name '__pycache__' -type d -prune -exec rm -rf {} +
+chown -R "$PANEL_USER:$PANEL_USER" "$PANEL_DIR/awgweb"
+find "$PANEL_DIR/awgweb" -type d -exec chmod 0700 {} +
+find "$PANEL_DIR/awgweb" -type f -exec chmod 0600 {} +
 systemctl restart awg-web.service
 sleep 2
 
@@ -49,7 +81,11 @@ else
     journalctl -u awg-web.service -n 30 --no-pager >&2 || true
     if [ -f "$DEST.bak.$TS" ]; then
         cp -a "$DEST.bak.$TS" "$DEST"
-        systemctl restart awg-web.service || true
     fi
+    if [ -d "$PANEL_DIR/awgweb.bak.$TS" ]; then
+        rm -rf "$PANEL_DIR/awgweb"
+        cp -a "$PANEL_DIR/awgweb.bak.$TS" "$PANEL_DIR/awgweb"
+    fi
+    systemctl restart awg-web.service || true
     exit 1
 fi
