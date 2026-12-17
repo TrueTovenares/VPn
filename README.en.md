@@ -43,6 +43,8 @@ The web panel creates, deletes, and renames clients, generates QR codes and
 configs, restarts interfaces, refreshes RU routes, and edits the upstream
 config.
 
+<img src="docs/images/panel.png" alt="AWG Router web panel: awg0 and awg1 interfaces, RU routes, traffic chart, log, and client list" width="900">
+
 ## Features
 
 **Router and networking**
